@@ -288,6 +288,8 @@ The pinned official dataset contains 2,556 questions and 609 corpus documents.
 Each question has a gold answer and evidence spanning multiple documents. The
 current source does not provide a `query_id`; `MultiHopAdapter` therefore assigns
 deterministic IDs from canonical source content rather than list position.
+The upstream dataset card identifies the data license as ODC-By; attribution and
+the immutable Hugging Face revision are preserved in `upstreams.lock.yaml`.
 
 `make bootstrap` verifies:
 
