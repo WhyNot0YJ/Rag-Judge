@@ -27,10 +27,14 @@ def _sample() -> BenchmarkSample:
 
 
 def test_experiment_names_are_truthful() -> None:
-    assert load_experiment("e1_vector").label == "Vector-oriented baseline"
-    assert load_experiment("e1_vector").retrieval.vector_similarity_weight == 1.0
-    assert load_experiment("e2_hybrid").retrieval.rerank_mode == "none"
-    assert load_experiment("e3_reranker").retrieval.rerank_mode == "ragflow_native"
+    vector = load_experiment("e1_vector")
+    hybrid = load_experiment("e2_hybrid")
+    reranker = load_experiment("e3_reranker")
+    assert vector.label == "Vector-oriented baseline"
+    assert vector.retrieval.vector_similarity_weight == 1.0
+    assert hybrid.retrieval.rerank_mode == "none"
+    assert reranker.retrieval.rerank_mode == "ragflow_native"
+    assert {vector.retrieval.page_size, hybrid.retrieval.page_size, reranker.retrieval.page_size} == {10}
 
 
 def test_context_budget_is_hard_limit() -> None:

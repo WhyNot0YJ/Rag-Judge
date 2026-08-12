@@ -58,6 +58,84 @@ def test_rank_eleven_is_not_scored() -> None:
     assert metrics == {"Hits@10": 0.0, "Hits@4": 0.0, "MAP@10": 0.0, "MRR@10": 0.0}
 
 
+@pytest.mark.parametrize("gold_rank", [9, 10])
+def test_evaluate_results_scores_rank_nine_and_ten_from_complete_candidates(
+    gold_rank: int,
+) -> None:
+    candidates = [
+        {"rank": rank, "text": "gold fact" if rank == gold_rank else f"irrelevant {rank}"}
+        for rank in range(1, 11)
+    ]
+    evaluation = evaluate_results(
+        [
+            {
+                "id": "q1",
+                "experiment": "e1_vector",
+                "question_type": "inference_query",
+                # This is the generator/RAGChecker input and must not drive @10.
+                "retrieved_context": [{"rank": 1, "text": "gold fact"}],
+                "retrieval_candidates": candidates,
+                "gold_evidence": [{"fact": "gold fact"}],
+                "metadata": {
+                    "retrieval_evaluation_depth": 10,
+                    "retrieval_api_returned_candidates": 10,
+                    "retrieval_returned_candidates": 10,
+                },
+            }
+        ]
+    )
+
+    metrics = evaluation["official"]["metrics"]
+    assert metrics["Hits@10"] == 1.0
+    assert metrics["Hits@4"] == 0.0
+    assert metrics["MRR@10"] == pytest.approx(1 / gold_rank)
+    assert metrics["MAP@10"] == pytest.approx(1 / gold_rank)
+    assert evaluation["candidate_source_records"] == {
+        "retrieval_candidates": 1,
+        "legacy_retrieved_context": 0,
+    }
+
+
+def test_evaluate_results_rejects_silently_truncated_new_candidate_artifact() -> None:
+    record = {
+        "experiment": "e2_hybrid",
+        "question_type": "inference_query",
+        "retrieval_candidates": [{"rank": rank, "text": f"candidate {rank}"} for rank in range(1, 9)],
+        "retrieved_context": [],
+        "gold_evidence": [{"fact": "gold"}],
+        "metadata": {
+            "retrieval_evaluation_depth": 10,
+            "retrieval_api_returned_candidates": 10,
+            "retrieval_returned_candidates": 8,
+        },
+    }
+
+    with pytest.raises(ValueError, match="retrieval_candidates is incomplete"):
+        evaluate_results([record])
+
+
+def test_evaluate_results_allows_threshold_induced_candidate_shortfall() -> None:
+    evaluation = evaluate_results(
+        [
+            {
+                "experiment": "e2_hybrid",
+                "question_type": "inference_query",
+                "retrieval_candidates": [{"rank": rank, "text": f"candidate {rank}"} for rank in range(1, 7)],
+                "retrieved_context": [],
+                "gold_evidence": [{"fact": "gold"}],
+                "metadata": {
+                    "retrieval_evaluation_depth": 10,
+                    "retrieval_api_returned_candidates": 6,
+                    "retrieval_returned_candidates": 6,
+                },
+            }
+        ]
+    )
+
+    assert evaluation["status"] == "ok"
+    assert evaluation["official"]["metrics"]["Hits@10"] == 0.0
+
+
 def test_evidence_recall_is_a_separate_macro_extension(
     retrieval_lists: tuple[list[list[str]], list[list[str]]],
 ) -> None:
@@ -97,6 +175,10 @@ def test_evaluate_results_excludes_null_query_and_labels_extensions() -> None:
     assert evaluation["extensions"]["metrics"] == {
         "EvidenceRecall@4": 1.0,
         "EvidenceRecall@10": 1.0,
+    }
+    assert evaluation["candidate_source_records"] == {
+        "retrieval_candidates": 0,
+        "legacy_retrieved_context": 1,
     }
     assert "not an upstream" in evaluation["extensions"]["methodology"]
 

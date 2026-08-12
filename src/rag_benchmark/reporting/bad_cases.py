@@ -122,6 +122,7 @@ def _case_payload(
         "question": record.get("query"),
         "gold_evidence": record.get("gold_evidence", []),
         "retrieved_context": record.get("retrieved_context", []),
+        "retrieval_candidates": record.get("retrieval_candidates", record.get("retrieved_context", [])),
         "gt_answer": record.get("gt_answer"),
         "response": record.get("response"),
         "diagnosis": diagnosis,

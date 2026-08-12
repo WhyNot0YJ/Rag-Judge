@@ -39,6 +39,7 @@ from rag_benchmark.models import (
 from rag_benchmark.settings import PROJECT_ROOT, load_yaml
 
 _SECRET_TOKEN = re.compile(r"(?i)\b(?:sk|ak)-[A-Za-z0-9_-]{8,}\b")
+_RETRIEVAL_METRIC_DEPTH = 10
 
 
 def _utc_now() -> str:
@@ -100,7 +101,7 @@ def _integration_dirty() -> bool | None:
     return bool(completed.stdout) if completed.returncode == 0 else None
 
 
-def _integration_tree_sha256() -> str:
+def integration_tree_sha256() -> str:
     """Fingerprint executable integration code, including uncommitted edits."""
 
     digest = hashlib.sha256()
@@ -113,7 +114,11 @@ def _integration_tree_sha256() -> str:
     ]
     files.extend(
         path
-        for path in (PROJECT_ROOT / "pyproject.toml", PROJECT_ROOT / "upstreams.lock.yaml")
+        for path in (
+            PROJECT_ROOT / "pyproject.toml",
+            PROJECT_ROOT / "upstreams.lock.yaml",
+            PROJECT_ROOT / "uv.lock",
+        )
         if path.is_file()
     )
     for path in sorted(files):
@@ -191,20 +196,18 @@ class BenchmarkRunner:
         retrieval = self.experiment.retrieval
         generator = self.models_config.get("bailian", {}).get("generator", {})
         configured_limits = [
-            name
-            for name in ("max_tokens", "max_completion_tokens")
-            if generator.get(name) is not None
+            name for name in ("max_tokens", "max_completion_tokens") if generator.get(name) is not None
         ]
         if len(configured_limits) != 1:
-            raise ValueError(
-                "Generator config must set exactly one of max_tokens or max_completion_tokens"
-            )
+            raise ValueError("Generator config must set exactly one of max_tokens or max_completion_tokens")
         if retrieval.enabled and (self.ragflow is None or not self.dataset_id):
             raise RuntimeError("Retrieval experiments require RAGFlow and an imported dataset ID")
-        if retrieval.rerank_mode == "ragflow_native" and not retrieval.rerank_id:
-            raise RuntimeError(
-                "RAGFLOW_RERANK_ID is required for the native reranker experiment"
+        if retrieval.enabled and retrieval.page_size < _RETRIEVAL_METRIC_DEPTH:
+            raise ValueError(
+                "Retrieval experiments must request at least 10 final candidates for @10 metrics"
             )
+        if retrieval.rerank_mode == "ragflow_native" and not retrieval.rerank_id:
+            raise RuntimeError("RAGFLOW_RERANK_ID is required for the native reranker experiment")
 
     @property
     def generator_model(self) -> str:
@@ -220,16 +223,25 @@ class BenchmarkRunner:
             return None
         return str(self.models_config["bailian"]["reranker"]["model"])
 
-    def _retrieve(self, sample: BenchmarkSample) -> tuple[list[RetrievedContext], dict[str, Any]]:
+    def _retrieve(
+        self,
+        sample: BenchmarkSample,
+        *,
+        progress: dict[str, Any] | None = None,
+    ) -> tuple[list[RetrievedContext], dict[str, Any]]:
         retrieval = self.experiment.retrieval
+        telemetry: dict[str, Any]
         if not retrieval.enabled:
             contexts = _oracle_contexts(sample) if self.experiment.use_gold_evidence else []
-            return contexts, {
+            telemetry = {
                 "retrieval_latency_ms": None,
                 "rerank_latency_ms": None,
                 "retrieval_request_id": None,
                 "rerank_request_id": None,
             }
+            if progress is not None:
+                progress.update({"contexts": list(contexts), "telemetry": dict(telemetry)})
+            return contexts, telemetry
 
         assert self.ragflow is not None and self.dataset_id is not None
         adapter_rerank = retrieval.rerank_mode == "bailian_adapter"
@@ -249,8 +261,30 @@ class BenchmarkRunner:
             keyword=retrieval.keyword,
         )
         contexts = list(response.contexts)
+        api_returned_candidates = len(contexts)
         rerank_latency: float | None = None
         rerank_request_id: str | None = None
+
+        telemetry = {
+            "retrieval_latency_ms": response.latency_ms,
+            "rerank_latency_ms": None,
+            "retrieval_request_id": response.request_id,
+            "rerank_request_id": None,
+            "retrieval_total_candidates": response.total,
+            "retrieval_api_page_size": page_size,
+            "retrieval_api_returned_candidates": api_returned_candidates,
+            "retrieval_evaluation_depth": _RETRIEVAL_METRIC_DEPTH,
+            "retrieval_returned_candidates": min(_RETRIEVAL_METRIC_DEPTH, api_returned_candidates),
+            "retrieval_candidate_stage": "retrieval",
+            "native_rerank_included_in_retrieval_latency": (retrieval.rerank_mode == "ragflow_native"),
+        }
+        if progress is not None:
+            progress.update(
+                {
+                    "contexts": list(contexts[:_RETRIEVAL_METRIC_DEPTH]),
+                    "telemetry": dict(telemetry),
+                }
+            )
 
         if adapter_rerank and contexts:
             reranker = self.models_config["bailian"]["reranker"]
@@ -258,7 +292,7 @@ class BenchmarkRunner:
                 sample.query,
                 [context.text for context in contexts],
                 model=str(reranker["model"]),
-                top_n=retrieval.page_size,
+                top_n=_RETRIEVAL_METRIC_DEPTH,
                 instruct=str(reranker.get("instruct") or "") or None,
             )
             contexts = [
@@ -269,20 +303,32 @@ class BenchmarkRunner:
                 )
                 for rank, item in enumerate(reranked.results, start=1)
             ]
+            expected = min(_RETRIEVAL_METRIC_DEPTH, api_returned_candidates)
+            if len(contexts) < expected:
+                raise RuntimeError(
+                    "Bailian reranker returned fewer candidates than its requested top_n: "
+                    f"expected {expected}, got {len(contexts)}"
+                )
             rerank_latency = reranked.latency_ms
             rerank_request_id = reranked.request_id
 
-        return contexts, {
-            "retrieval_latency_ms": response.latency_ms,
-            # Native RAGFlow does not expose model-only rerank latency.
-            "rerank_latency_ms": rerank_latency,
-            "retrieval_request_id": response.request_id,
-            "rerank_request_id": rerank_request_id,
-            "retrieval_total_candidates": response.total,
-            "native_rerank_included_in_retrieval_latency": (
-                retrieval.rerank_mode == "ragflow_native"
-            ),
-        }
+        contexts = contexts[:_RETRIEVAL_METRIC_DEPTH]
+        telemetry.update(
+            {
+                # Native RAGFlow does not expose model-only rerank latency.
+                "rerank_latency_ms": rerank_latency,
+                "rerank_request_id": rerank_request_id,
+                "retrieval_returned_candidates": len(contexts),
+                "retrieval_candidate_shortfall": max(0, _RETRIEVAL_METRIC_DEPTH - len(contexts)),
+                "retrieval_candidates_complete_for_api_return": (
+                    len(contexts) == min(_RETRIEVAL_METRIC_DEPTH, api_returned_candidates)
+                ),
+                "retrieval_candidate_stage": ("reranked" if adapter_rerank else "retrieval"),
+            }
+        )
+        if progress is not None:
+            progress.update({"contexts": list(contexts), "telemetry": dict(telemetry)})
+        return contexts, telemetry
 
     def _run_sample(self, sample: BenchmarkSample) -> BenchmarkResult:
         started_at = _utc_now()
@@ -291,17 +337,37 @@ class BenchmarkRunner:
         rerank_latency: float | None = None
         request_ids: dict[str, str | None] = {}
         selected_contexts: list[RetrievedContext] = []
+        retrieval_candidates: list[RetrievedContext] = []
+        retrieval_progress: dict[str, Any] = {"contexts": [], "telemetry": {}}
         metadata: dict[str, Any] = {
             "question_type": sample.metadata.get("question_type"),
             "prompt_version": self.benchmark_config["generator"]["prompt_version"],
         }
+
+        def capture_telemetry(telemetry: dict[str, Any]) -> None:
+            nonlocal retrieval_latency, rerank_latency
+            retrieval_latency = telemetry.get("retrieval_latency_ms")
+            rerank_latency = telemetry.get("rerank_latency_ms")
+            request_ids["retrieval"] = telemetry.get("retrieval_request_id")
+            request_ids["rerank"] = telemetry.get("rerank_request_id")
+            metadata.update(
+                {
+                    key: value
+                    for key, value in telemetry.items()
+                    if key
+                    not in {
+                        "retrieval_latency_ms",
+                        "rerank_latency_ms",
+                        "retrieval_request_id",
+                        "rerank_request_id",
+                    }
+                }
+            )
+
         try:
-            contexts, telemetry = self._retrieve(sample)
-            retrieval_latency = telemetry.pop("retrieval_latency_ms")
-            rerank_latency = telemetry.pop("rerank_latency_ms")
-            request_ids["retrieval"] = telemetry.pop("retrieval_request_id")
-            request_ids["rerank"] = telemetry.pop("rerank_request_id")
-            metadata.update(telemetry)
+            contexts, telemetry = self._retrieve(sample, progress=retrieval_progress)
+            retrieval_candidates = list(contexts)
+            capture_telemetry(telemetry)
 
             messages, selected_texts = build_messages(
                 sample,
@@ -320,9 +386,7 @@ class BenchmarkRunner:
                     else None
                 ),
                 max_tokens=(
-                    int(generator["max_tokens"])
-                    if generator.get("max_tokens") is not None
-                    else None
+                    int(generator["max_tokens"]) if generator.get("max_tokens") is not None else None
                 ),
                 enable_thinking=bool(generator["enable_thinking"]),
             )
@@ -344,6 +408,7 @@ class BenchmarkRunner:
                 generator_model=completion.model,
                 embedding_model=self.embedding_model,
                 rerank_model=self.rerank_model,
+                retrieval_candidates=[context_to_dict(item) for item in retrieval_candidates],
                 status="ok",
                 source_index=sample.source_index,
                 question_type=str(sample.metadata.get("question_type") or ""),
@@ -353,6 +418,15 @@ class BenchmarkRunner:
                 metadata=metadata,
             )
         except Exception as exc:
+            if not retrieval_candidates:
+                partial_contexts = retrieval_progress.get("contexts")
+                if isinstance(partial_contexts, list):
+                    retrieval_candidates = [
+                        item for item in partial_contexts if isinstance(item, RetrievedContext)
+                    ]
+            partial_telemetry = retrieval_progress.get("telemetry")
+            if isinstance(partial_telemetry, dict):
+                capture_telemetry(partial_telemetry)
             return BenchmarkResult(
                 id=sample.id,
                 query=sample.query,
@@ -370,6 +444,7 @@ class BenchmarkRunner:
                 generator_model=self.generator_model,
                 embedding_model=self.embedding_model,
                 rerank_model=self.rerank_model,
+                retrieval_candidates=[context_to_dict(item) for item in retrieval_candidates],
                 status="error",
                 error=_safe_error(exc),
                 source_index=sample.source_index,
@@ -417,9 +492,7 @@ class BenchmarkRunner:
             "models": {
                 "generator": bailian_config.get("generator"),
                 "embedding_model": self.embedding_model,
-                "reranker": (
-                    bailian_config.get("reranker") if self.rerank_model is not None else None
-                ),
+                "reranker": (bailian_config.get("reranker") if self.rerank_model is not None else None),
             },
             "runtime": {
                 "dataset_id": self.dataset_id,
@@ -427,7 +500,7 @@ class BenchmarkRunner:
                 "bailian_region": bailian_config.get("region"),
                 "integration_commit": _integration_commit(),
                 "integration_dirty": _integration_dirty(),
-                "integration_tree_sha256": _integration_tree_sha256(),
+                "integration_tree_sha256": integration_tree_sha256(),
             },
         }
 
@@ -436,9 +509,7 @@ class BenchmarkRunner:
         fingerprint = _canonical_sha256(contract)
         if resume and (self.output_path.exists() or manifest_path.exists()):
             if not manifest_path.is_file():
-                raise RuntimeError(
-                    f"Cannot safely resume {self.output_path}: run manifest is missing"
-                )
+                raise RuntimeError(f"Cannot safely resume {self.output_path}: run manifest is missing")
             existing = read_json(manifest_path)
             if not isinstance(existing, dict):
                 raise RuntimeError(f"Cannot safely resume {self.output_path}: invalid manifest")
@@ -474,9 +545,7 @@ class BenchmarkRunner:
             raise FileExistsError(
                 f"{self.output_path} already exists; choose another output or pass --resume"
             )
-        selected_seed = int(
-            seed if seed is not None else self.benchmark_config["dataset"]["seed"]
-        )
+        selected_seed = int(seed if seed is not None else self.benchmark_config["dataset"]["seed"])
         samples = self.dataset.select_samples(
             limit,
             seed=selected_seed,
@@ -590,10 +659,7 @@ def create_runner(
 ) -> BenchmarkRunner:
     default_qa, default_corpus = default_dataset_paths()
     experiment = load_experiment(experiment_name)
-    if (
-        experiment.retrieval.rerank_mode == "ragflow_native"
-        and not experiment.retrieval.rerank_id
-    ):
+    if experiment.retrieval.rerank_mode == "ragflow_native" and not experiment.retrieval.rerank_id:
         raise RuntimeError("RAGFLOW_RERANK_ID is required for the native reranker experiment")
     dataset = MultiHopAdapter(qa_path or default_qa, corpus_path or default_corpus)
     models = load_yaml("configs/models.yaml")
@@ -634,4 +700,5 @@ __all__ = [
     "dataset_id_from_state",
     "dataset_provenance_from_state",
     "default_dataset_paths",
+    "integration_tree_sha256",
 ]

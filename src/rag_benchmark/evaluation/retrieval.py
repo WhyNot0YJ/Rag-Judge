@@ -7,6 +7,16 @@ from rag_benchmark.models import BenchmarkResult
 
 OFFICIAL_METRIC_NAMES = ("Hits@10", "Hits@4", "MAP@10", "MRR@10")
 EXTENSION_METRIC_NAMES = ("EvidenceRecall@4", "EvidenceRecall@10")
+_OFFICIAL_DEPTH = 10
+_NON_RETRIEVAL_EXPERIMENTS = {
+    "e0",
+    "e0_closed",
+    "e0_closed_book",
+    "closed",
+    "closed_book",
+    "oracle",
+    "e4_oracle",
+}
 
 
 def _official_normalize(value: str) -> str:
@@ -131,6 +141,55 @@ def _question_type(record: BenchmarkResult | Mapping[str, Any], index: int) -> s
     return value
 
 
+def _is_real_rag_record(record: BenchmarkResult | Mapping[str, Any]) -> bool:
+    value = _record_field(record, "experiment")
+    if type(value) is not str or not value.strip():
+        # This evaluator is only invoked for retrieval experiments by the CLI.
+        # Treat an anonymous new-schema record conservatively as real RAG.
+        return True
+    normalised = value.strip().lower().replace("-", "_").replace(" ", "_")
+    return normalised not in _NON_RETRIEVAL_EXPERIMENTS
+
+
+def _retrieval_items(record: BenchmarkResult | Mapping[str, Any], index: int) -> tuple[Sequence[Any], str]:
+    metadata = _record_field(record, "metadata")
+    if isinstance(record, BenchmarkResult):
+        use_candidates = bool(record.retrieval_candidates) or (
+            isinstance(metadata, Mapping) and "retrieval_evaluation_depth" in metadata
+        )
+        contexts: Any = record.retrieval_candidates if use_candidates else record.retrieved_context
+    else:
+        use_candidates = "retrieval_candidates" in record
+        contexts = record.get("retrieval_candidates") if use_candidates else record.get("retrieved_context")
+    field = "retrieval_candidates" if use_candidates else "retrieved_context"
+    if not isinstance(contexts, Sequence) or isinstance(contexts, (str, bytes)):
+        raise ValueError(f"results[{index}].{field} must be a list")
+
+    if use_candidates and _is_real_rag_record(record):
+        if not isinstance(metadata, Mapping):
+            raise ValueError(f"results[{index}] retrieval_candidates require retrieval metadata")
+        depth = metadata.get("retrieval_evaluation_depth")
+        api_returned = metadata.get("retrieval_api_returned_candidates")
+        if isinstance(depth, bool) or not isinstance(depth, int) or depth < _OFFICIAL_DEPTH:
+            raise ValueError(f"results[{index}].metadata.retrieval_evaluation_depth must be >= 10")
+        if isinstance(api_returned, bool) or not isinstance(api_returned, int) or api_returned < 0:
+            raise ValueError(
+                f"results[{index}].metadata.retrieval_api_returned_candidates must be a non-negative integer"
+            )
+        expected = min(_OFFICIAL_DEPTH, api_returned)
+        if len(contexts) != expected:
+            raise ValueError(
+                f"results[{index}].retrieval_candidates is incomplete: expected {expected} "
+                f"from {api_returned} API-returned candidates, found {len(contexts)}"
+            )
+        recorded_returned = metadata.get("retrieval_returned_candidates")
+        if recorded_returned is not None and recorded_returned != len(contexts):
+            raise ValueError(
+                f"results[{index}].metadata.retrieval_returned_candidates does not match retrieval_candidates"
+            )
+    return contexts, field
+
+
 def evaluate_results(
     results: Iterable[BenchmarkResult | Mapping[str, Any]],
 ) -> dict[str, Any]:
@@ -140,6 +199,7 @@ def evaluate_results(
     gold_lists: list[list[str]] = []
     total_records = 0
     excluded_null_queries = 0
+    candidate_source_records = {"retrieval_candidates": 0, "legacy_retrieved_context": 0}
 
     for index, record in enumerate(results):
         total_records += 1
@@ -148,15 +208,16 @@ def evaluate_results(
             excluded_null_queries += 1
             continue
 
-        contexts = _record_field(record, "retrieved_context")
+        contexts, context_field = _retrieval_items(record, index)
         evidence = _record_field(record, "gold_evidence")
-        if not isinstance(contexts, Sequence) or isinstance(contexts, (str, bytes)):
-            raise ValueError(f"results[{index}].retrieved_context must be a list")
         if not isinstance(evidence, Sequence) or isinstance(evidence, (str, bytes)):
             raise ValueError(f"results[{index}].gold_evidence must be a list")
+        candidate_source_records[
+            "retrieval_candidates" if context_field == "retrieval_candidates" else "legacy_retrieved_context"
+        ] += 1
         retrieved_lists.append(
             [
-                _item_text(item, "text", f"results[{index}].retrieved_context[{rank}]")
+                _item_text(item, "text", f"results[{index}].{context_field}[{rank}]")
                 for rank, item in enumerate(contexts)
             ]
         )
@@ -190,6 +251,7 @@ def evaluate_results(
         "total_records": total_records,
         "evaluated_queries": evaluated_queries,
         "excluded_null_queries": excluded_null_queries,
+        "candidate_source_records": candidate_source_records,
         "official": {
             "source": "MultiHop-RAG retrieval_evaluate.py",
             "matching": "gold fact substring in retrieved text after removing ASCII spaces and LF",
@@ -198,7 +260,7 @@ def evaluate_results(
         "extensions": {
             "methodology": (
                 "Macro average of the fraction of distinct gold evidence facts found by substring "
-                "matching in the first K retrieved contexts. This is an integration-repository "
+                "matching in the first K retrieval candidates. This is an integration-repository "
                 "extension, not an upstream MultiHop-RAG metric."
             ),
             "metrics": extension_values,

@@ -73,6 +73,10 @@ class BenchmarkResult:
     generator_model: str
     embedding_model: str
     rerank_model: str | None
+    # The complete ordered retrieval/rerank result used for retrieval metrics.
+    # ``retrieved_context`` remains the (possibly clipped) subset actually sent
+    # to the generator and RAGChecker.
+    retrieval_candidates: list[dict[str, Any]] = field(default_factory=list)
     status: str = "ok"
     error: dict[str, Any] | None = None
     source_index: int | None = None
@@ -88,7 +92,12 @@ class BenchmarkResult:
     @classmethod
     def from_dict(cls, value: dict[str, Any]) -> BenchmarkResult:
         known = {item.name for item in cls.__dataclass_fields__.values()}
-        return cls(**{key: val for key, val in value.items() if key in known})
+        payload = {key: val for key, val in value.items() if key in known}
+        # Preserve the documented legacy-artifact fallback even after a mapping
+        # has been materialised as a BenchmarkResult.
+        if "retrieval_candidates" not in value:
+            payload["retrieval_candidates"] = list(value.get("retrieved_context") or [])
+        return cls(**payload)
 
 
 def evidence_to_dict(evidence: GoldEvidence) -> dict[str, Any]:
