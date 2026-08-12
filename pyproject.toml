@@ -26,10 +26,12 @@ dev = [
   "ruff>=0.6,<1",
   "types-psutil>=7,<8",
   "types-PyYAML>=6,<7",
+  "uv==0.8.22",
 ]
 eval = [
   "ragchecker==0.1.9",
   "refchecker==0.2.17",
+  "en-core-web-sm @ https://github.com/explosion/spacy-models/releases/download/en_core_web_sm-3.8.0/en_core_web_sm-3.8.0-py3-none-any.whl",
 ]
 
 [project.scripts]
@@ -41,6 +43,9 @@ rag-report = "rag_benchmark.reporting.report:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/rag_benchmark", "src/benchmark"]
+
+[tool.hatch.metadata]
+allow-direct-references = true
 
 [tool.pytest.ini_options]
 addopts = "-ra --strict-markers"

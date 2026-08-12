@@ -13,8 +13,13 @@ concurrency:
 
 jobs:
   quality:
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        python: ["3.10", "3.12"]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
     steps:
       - name: Check out integration repository
         uses: actions/checkout@v4
@@ -22,26 +27,58 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
-          python-version: "3.10"
+          python-version: ${{ matrix.python }}
           cache: pip
 
-      - name: Install offline-test dependencies
-        run: python -m pip install --upgrade pip && python -m pip install -e ".[dev]"
+      - name: Install locked environment manager
+        run: python -m pip install uv==0.8.22
+
+      - name: Verify dependency lock
+        run: python -m uv lock --check
 
       - name: Lint
-        run: python -m ruff check src tests
+        run: python -m uv run --frozen --extra dev ruff check src tests
 
       - name: Type-check
-        run: python -m mypy src/rag_benchmark src/benchmark
+        run: python -m uv run --frozen --extra dev mypy src/rag_benchmark src/benchmark
 
       - name: Run offline unit tests
-        run: python -m pytest -m "not integration and not e2e"
+        run: python -m uv run --frozen --extra dev pytest -m "not integration and not e2e"
 
       - name: Scan repository for committed secrets
-        run: python -m rag_benchmark.ops secrets
+        run: python -m uv run --frozen --extra dev python -m rag_benchmark.ops secrets
+
+      - name: Verify installed dependency graph
+        run: python -m uv pip check --python .venv
 
       - name: Assert CI did not receive external credentials
         shell: bash
         run: |
           test -z "${DASHSCOPE_API_KEY:-}"
           test -z "${RAGFLOW_API_KEY:-}"
+
+  eval-environment:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Check out integration repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install locked environment manager
+        run: python -m pip install uv==0.8.22
+
+      - name: Install isolated evaluation environment from lock
+        env:
+          UV_PROJECT_ENVIRONMENT: .venv-eval
+        run: python -m uv sync --extra eval --no-dev --frozen
+
+      - name: Verify RAGChecker environment
+        run: |
+          python -m uv pip check --python .venv-eval/bin/python
+          .venv-eval/bin/python -c "import importlib.metadata as m,spacy.util; assert m.version('ragchecker') == '0.1.9'; assert m.version('refchecker') == '0.2.17'; assert spacy.util.is_package('en_core_web_sm')"
