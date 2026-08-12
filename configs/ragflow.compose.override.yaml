@@ -1,0 +1,16 @@
+# Integration-only port override. The official v0.26.4 services and images are
+# unchanged; MySQL/Redis stay reachable on the private Compose network but are
+# not published because this workstation already uses host ports 3306/6379.
+services:
+  mysql:
+    ports: !reset []
+  redis:
+    ports: !reset []
+  ragflow-cpu:
+    ports: !override
+      - "80:80"
+      - "9380:9380"
+      - "9381:9381"
+      - "9382:9382"
+      - "9383:9383"
+      - "9384:9384"

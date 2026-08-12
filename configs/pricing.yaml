@@ -1,0 +1,33 @@
+schema_version: 1
+currency: CNY
+unit: per_1m_tokens
+pricing_timestamp: "2026-08-12"
+regions:
+  cn-beijing:
+    qwen3-8b:
+      input: 0.5
+      output_non_thinking: 2.0
+      output_thinking: 5.0
+    qwen3.7-plus:
+      input_le_256k: 2.0
+      output_le_256k: 8.0
+      input_gt_256k: 6.0
+      output_gt_256k: 24.0
+    qwen3.7-text-embedding:
+      input: 0.5
+    qwen3-rerank:
+      input: 0.5
+  ap-southeast-1:
+    qwen3-8b:
+      input: 1.321
+      output_non_thinking: 5.137
+      output_thinking: 15.412
+    qwen3.7-plus:
+      input_le_256k: 2.998
+      output_le_256k: 11.991
+      input_gt_256k: 8.993
+      output_gt_256k: 35.972
+    qwen3.7-text-embedding:
+      input: 0.525
+    qwen3-rerank:
+      input: 0.749

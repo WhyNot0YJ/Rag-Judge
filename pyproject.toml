@@ -1,0 +1,64 @@
+[build-system]
+requires = ["hatchling>=1.25"]
+build-backend = "hatchling.build"
+
+[project]
+name = "ragflow-multihop-benchmark"
+version = "0.1.0"
+description = "Reproducible RAGFlow benchmark using MultiHop-RAG and RAGChecker"
+readme = "README.md"
+requires-python = ">=3.10,<3.13"
+license = { text = "Apache-2.0" }
+authors = [{ name = "RAGFlow MultiHop Benchmark contributors" }]
+dependencies = [
+  "httpx>=0.27,<1",
+  "matplotlib>=3.9,<4",
+  "psutil>=6,<8",
+  "python-dotenv>=1,<2",
+  "PyYAML>=6,<7",
+]
+
+[project.optional-dependencies]
+dev = [
+  "mypy>=1.11,<2",
+  "pytest>=8.3,<9",
+  "pytest-cov>=5,<7",
+  "ruff>=0.6,<1",
+  "types-psutil>=7,<8",
+  "types-PyYAML>=6,<7",
+]
+eval = [
+  "ragchecker==0.1.9",
+  "refchecker==0.2.17",
+]
+
+[project.scripts]
+rag-benchmark = "rag_benchmark.cli:main"
+rag-bootstrap = "rag_benchmark.bootstrap:main"
+rag-evaluate = "rag_benchmark.evaluation.cli:main"
+rag-import = "rag_benchmark.ingestion.importer:main"
+rag-report = "rag_benchmark.reporting.report:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/rag_benchmark", "src/benchmark"]
+
+[tool.pytest.ini_options]
+addopts = "-ra --strict-markers"
+testpaths = ["tests"]
+markers = [
+  "integration: requires a live external service and credentials",
+  "e2e: requires RAGFlow, Bailian, and RAGChecker",
+]
+
+[tool.ruff]
+line-length = 110
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM"]
+
+[tool.mypy]
+python_version = "3.10"
+warn_unused_configs = true
+check_untyped_defs = true
+no_implicit_optional = true

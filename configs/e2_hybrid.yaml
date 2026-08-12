@@ -1,0 +1,12 @@
+id: e2_hybrid
+label: RAGFlow native hybrid
+retrieval:
+  enabled: true
+  page_size: 8
+  similarity_threshold: 0.2
+  vector_similarity_weight: 0.3
+  top_k: 1024
+  keyword: false
+  rerank_mode: none
+generation:
+  use_gold_evidence: false

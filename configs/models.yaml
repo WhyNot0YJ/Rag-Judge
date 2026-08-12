@@ -1,0 +1,32 @@
+schema_version: 1
+bailian:
+  region: ${BAILIAN_REGION}
+  workspace_id: ${BAILIAN_WORKSPACE_ID}
+  base_url: ${BAILIAN_BASE_URL}
+  rerank_base_url: ${BAILIAN_RERANK_BASE_URL}
+  generator:
+    model: ${GENERATOR_MODEL:-qwen3-8b}
+    temperature: 0.0
+    max_completion_tokens: 768
+    enable_thinking: false
+  judge:
+    model: ${JUDGE_MODEL:-qwen3.7-plus}
+    temperature: 0.0
+    max_completion_tokens: 2048
+    enable_thinking: false
+  embedding:
+    model: ${EMBEDDING_MODEL:-qwen3.7-text-embedding}
+    dimensions: 1024
+  reranker:
+    model: ${RERANK_MODEL:-qwen3-rerank}
+    instruct: Given a web search query, retrieve relevant passages that answer the query.
+ragflow:
+  base_url: ${RAGFLOW_BASE_URL:-http://localhost:9380}
+  dataset_name: ${RAGFLOW_DATASET_NAME:-multihop-rag-benchmark-v1}
+  embedding_model: ${RAGFLOW_EMBEDDING_MODEL:-qwen3.7-text-embedding@OpenAI-API-Compatible}
+  rerank_id: ${RAGFLOW_RERANK_ID}
+http:
+  timeout_seconds: 60
+  max_retries: 4
+  backoff_initial_seconds: 1
+  backoff_max_seconds: 16

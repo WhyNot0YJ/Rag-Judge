@@ -1,0 +1,25 @@
+schema_version: 1
+dataset:
+  seed: 20260812
+  selection: deterministic_stratified_prefix
+  expected_queries: 2556
+  expected_documents: 609
+generator:
+  prompt_version: v1
+  system_prompt: >-
+    Answer the question using only the supplied context when context is present.
+    If the evidence is insufficient, answer "Insufficient information.".
+    Give a concise answer and do not invent facts.
+context:
+  max_chunks: 8
+  max_characters: 24000
+  format: numbered_plain_text_v1
+stages:
+  smoke: 5
+  validation: 30
+  small: 100
+  full: 2556
+judge_stability:
+  sample_size: 5
+  repeats: 2
+  seed: 20260812

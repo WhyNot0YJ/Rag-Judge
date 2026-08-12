@@ -1,0 +1,14 @@
+id: e3_reranker
+label: Native hybrid + qwen3-rerank
+retrieval:
+  enabled: true
+  page_size: 8
+  candidate_page_size: 64
+  similarity_threshold: 0.2
+  vector_similarity_weight: 0.3
+  top_k: 64
+  keyword: false
+  rerank_mode: ragflow_native
+  rerank_id: ${RAGFLOW_RERANK_ID}
+generation:
+  use_gold_evidence: false

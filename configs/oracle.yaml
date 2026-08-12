@@ -1,0 +1,6 @@
+id: oracle
+label: Oracle gold evidence
+retrieval:
+  enabled: false
+generation:
+  use_gold_evidence: true

@@ -1,0 +1,40 @@
+.env
+.env.*
+!.env.example
+.venv/
+.venv-eval/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Upstreams and downloaded benchmark data are reproducibly bootstrapped.
+external/
+data/raw/
+data/corpus/
+data/state/
+
+# Runtime artifacts may contain API responses or large benchmark payloads.
+results/*
+!results/.gitkeep
+reports/generated/*
+reports/figures/*
+!reports/figures/.gitkeep
+reports/bootstrap.json
+reports/environment.json
+reports/upstream_integrity.json
+reports/secret_scan.json
+
+# RAGChecker worker checkpoints.
+*.checkpoint.json
+
+# Local tooling.
+.codegraph/
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
