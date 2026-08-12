@@ -51,6 +51,8 @@ def test_get_or_create_dataset_reuses_exact_name_and_checks_embedding() -> None:
                         "id": "dataset-one",
                         "name": "MultiHop",
                         "embedding_model": "embed@OpenAI-API-Compatible",
+                        "chunk_method": "naive",
+                        "parser_config": {},
                     }
                 ],
             },
@@ -67,6 +69,114 @@ def test_get_or_create_dataset_reuses_exact_name_and_checks_embedding() -> None:
 
     with pytest.raises(RAGFlowAPIError, match="not configured model"):
         client.get_or_create_dataset("multihop", embedding_model="other@Provider")
+
+
+def test_get_or_create_discovers_absent_name_without_filtered_error() -> None:
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        if request.method == "GET":
+            # Locked RAGFlow returns code 102 for a filtered absent name, so
+            # get_or_create must discover via the unfiltered collection.
+            assert "name" not in request.url.params
+            return httpx.Response(200, json={"code": 0, "data": []}, request=request)
+        payload = json.loads(request.content)
+        return httpx.Response(
+            200,
+            json={"code": 0, "data": {"id": "created", **payload}},
+            request=request,
+        )
+
+    dataset, created = _client(httpx.MockTransport(handler)).get_or_create_dataset(
+        "new-dataset",
+        embedding_model="embed@Provider",
+        chunk_method="naive",
+        parser_config={"chunk_token_num": 256},
+    )
+    assert created
+    assert dataset["id"] == "created"
+    assert [request.method for request in requests] == ["GET", "POST"]
+
+
+def test_ambiguous_dataset_create_reconciles_without_replaying_post() -> None:
+    created = False
+    post_calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal created, post_calls
+        dataset = {
+            "id": "created",
+            "name": "new-dataset",
+            "embedding_model": "embed@Provider",
+            "chunk_method": "naive",
+            "parser_config": {"chunk_token_num": 256},
+        }
+        if request.method == "GET":
+            return httpx.Response(
+                200,
+                json={"code": 0, "data": [dataset] if created else []},
+                request=request,
+            )
+        post_calls += 1
+        created = True
+        raise httpx.ReadTimeout("response lost after create", request=request)
+
+    raw = httpx.Client(
+        base_url="https://ragflow.test/api/v1/",
+        transport=httpx.MockTransport(handler),
+    )
+    client = RAGFlowClient(
+        base_url="https://ragflow.test",
+        http_client=raw,
+        retry_policy=RetryPolicy(
+            max_retries=4,
+            initial_seconds=0,
+            max_seconds=0,
+            jitter_ratio=0,
+        ),
+        sleep=lambda _: None,
+    )
+    dataset, was_created = client.get_or_create_dataset(
+        "new-dataset",
+        embedding_model="embed@Provider",
+        parser_config={"chunk_token_num": 256},
+    )
+    assert was_created
+    assert dataset["id"] == "created"
+    assert post_calls == 1
+
+
+def test_non_idempotent_upload_and_parse_never_use_transport_retry() -> None:
+    calls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request.url.path)
+        raise httpx.ReadTimeout("ambiguous mutation", request=request)
+
+    raw = httpx.Client(
+        base_url="https://ragflow.test/api/v1/",
+        transport=httpx.MockTransport(handler),
+    )
+    client = RAGFlowClient(
+        base_url="https://ragflow.test",
+        http_client=raw,
+        retry_policy=RetryPolicy(
+            max_retries=4,
+            initial_seconds=0,
+            max_seconds=0,
+            jitter_ratio=0,
+        ),
+        sleep=lambda _: None,
+    )
+    with pytest.raises(Exception, match="ReadTimeout"):
+        client.upload_document("dataset", filename="one.txt", content="body")
+    with pytest.raises(Exception, match="ReadTimeout"):
+        client.parse_documents("dataset", ["document"])
+    assert calls == [
+        "/api/v1/datasets/dataset/documents",
+        "/api/v1/datasets/dataset/chunks",
+    ]
 
 
 def test_create_upload_update_and_parse_use_only_public_api() -> None:

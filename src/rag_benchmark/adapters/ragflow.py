@@ -28,6 +28,34 @@ class RAGFlowAPIError(RuntimeError):
         self.request_id = request_id
 
 
+def is_ambiguous_mutation_error(exc: BaseException) -> bool:
+    """Whether a failed mutation may already have reached RAGFlow.
+
+    Connection failures, malformed success responses, and server-side 5xx
+    responses are ambiguous.  Validation/authentication errors are not.
+    Callers must reconcile through a public GET before deciding whether a
+    mutation can safely be attempted again.
+    """
+
+    if isinstance(exc, HTTPRequestError):
+        status = exc.status_code
+        return (
+            status is None
+            or status >= 500
+            or 200 <= status <= 299
+            or status in {408, 425, 429}
+        )
+    if isinstance(exc, RAGFlowAPIError):
+        code = exc.code
+        if code is None:
+            return False
+        try:
+            return int(code) >= 500
+        except (TypeError, ValueError):
+            return False
+    return False
+
+
 class DocumentPollingTimeout(TimeoutError):
     def __init__(
         self,
@@ -148,6 +176,40 @@ def _normalise_status(value: Any, progress: Any = None) -> str:
     return status
 
 
+def _configuration_mismatch(
+    actual: Mapping[str, Any],
+    expected: Mapping[str, Any],
+    *,
+    prefix: str,
+) -> str | None:
+    """Return the first missing/different configured field.
+
+    RAGFlow expands parser configuration with server defaults, so an exact
+    dictionary comparison would reject a correctly configured dataset.  Every
+    value explicitly requested by this project must nevertheless be present
+    and equal in the public API response.
+    """
+
+    for key, expected_value in expected.items():
+        path = f"{prefix}.{key}" if prefix else str(key)
+        if key not in actual:
+            return f"{path} is not exposed by the public API"
+        actual_value = actual[key]
+        if isinstance(expected_value, Mapping):
+            if not isinstance(actual_value, Mapping):
+                return f"{path} is not an object"
+            mismatch = _configuration_mismatch(
+                actual_value,
+                expected_value,
+                prefix=path,
+            )
+            if mismatch:
+                return mismatch
+        elif actual_value != expected_value:
+            return f"{path} is {actual_value!r}, expected {expected_value!r}"
+    return None
+
+
 class RAGFlowClient:
     def __init__(
         self,
@@ -167,22 +229,35 @@ class RAGFlowClient:
         if api_key:
             headers["Authorization"] = f"Bearer {api_key}"
         self._has_api_key = bool(api_key)
+        resolved_timeout = (
+            timeout_seconds
+            if timeout_seconds is not None
+            else env_float(
+                "HTTP_TIMEOUT_SECONDS",
+                float(
+                    load_yaml("configs/models.yaml")
+                    .get("http", {})
+                    .get("timeout_seconds", 60.0)
+                ),
+            )
+        )
         self._http = SyncHTTPClient(
             base_url=root,
             headers=headers,
-            timeout_seconds=(
-                timeout_seconds
-                if timeout_seconds is not None
-                else env_float(
-                    "HTTP_TIMEOUT_SECONDS",
-                    float(
-                        load_yaml("configs/models.yaml")
-                        .get("http", {})
-                        .get("timeout_seconds", 60.0)
-                    ),
-                )
-            ),
+            timeout_seconds=resolved_timeout,
             retry_policy=retry_policy or _default_retry_policy(),
+            client=http_client,
+            sleep=sleep,
+        )
+        # Dataset creation, document upload, and parse submission are
+        # non-idempotent and RAGFlow exposes no idempotency-key field.  They
+        # must never inherit the generic transport's blind retry policy.
+        # Higher layers reconcile through public GET/list endpoints first.
+        self._mutation_http = SyncHTTPClient(
+            base_url=root,
+            headers=headers,
+            timeout_seconds=resolved_timeout,
+            retry_policy=RetryPolicy(max_retries=0),
             client=http_client,
             sleep=sleep,
         )
@@ -190,7 +265,11 @@ class RAGFlowClient:
         self._clock = clock
 
     def close(self) -> None:
+        self._mutation_http.close()
         self._http.close()
+
+    def sleep(self, seconds: float) -> None:
+        self._sleep(seconds)
 
     def __enter__(self) -> RAGFlowClient:
         return self
@@ -207,8 +286,17 @@ class RAGFlowClient:
     def _request_json(
         self, method: str, path: str, **kwargs: Any
     ) -> tuple[dict[str, Any], httpx.Response]:
+        return self._request_json_with(self._http, method, path, **kwargs)
+
+    def _request_json_with(
+        self,
+        client: SyncHTTPClient,
+        method: str,
+        path: str,
+        **kwargs: Any,
+    ) -> tuple[dict[str, Any], httpx.Response]:
         self._require_api_key()
-        body, response = self._http.request_json_with_response(method, path, **kwargs)
+        body, response = client.request_json_with_response(method, path, **kwargs)
         code = body.get("code")
         if code not in (0, "0"):
             request_id = _request_id(body, response)
@@ -275,6 +363,91 @@ class RAGFlowClient:
             raise RAGFlowAPIError("RAGFlow list datasets response is missing a data array")
         return data
 
+    def list_all_datasets(self, *, page_size: int = 100) -> list[dict[str, Any]]:
+        """List datasets without a name filter.
+
+        In the locked v0.26.4 API, filtering by an absent name returns
+        application error 102 instead of an empty list.  Unfiltered pagination
+        is therefore the only public-API discovery path that can distinguish
+        "not found" from an actual API failure.
+        """
+
+        if page_size <= 0 or page_size > 100:
+            raise ValueError("page_size must be between 1 and 100")
+        datasets: list[dict[str, Any]] = []
+        seen_ids: set[str] = set()
+        page = 1
+        while True:
+            items = self.list_datasets(page=page, page_size=page_size)
+            added = 0
+            for item in items:
+                dataset_id = str(item.get("id") or "")
+                if not dataset_id:
+                    raise RAGFlowAPIError("RAGFlow dataset listing contains an item without id")
+                if dataset_id in seen_ids:
+                    continue
+                seen_ids.add(dataset_id)
+                datasets.append(item)
+                added += 1
+            if len(items) < page_size:
+                return datasets
+            if added == 0:
+                raise RAGFlowAPIError("RAGFlow dataset pagination made no progress")
+            page += 1
+
+    @staticmethod
+    def _validate_dataset_configuration(
+        dataset: Mapping[str, Any],
+        *,
+        name: str,
+        embedding_model: str,
+        chunk_method: str,
+        parser_config: Mapping[str, Any] | None,
+        description: str | None = None,
+    ) -> None:
+        dataset_id = str(dataset.get("id") or "")
+        if not dataset_id:
+            raise RAGFlowAPIError("RAGFlow dataset response is missing id")
+        actual_name = dataset.get("name")
+        if not isinstance(actual_name, str) or actual_name.casefold() != name.casefold():
+            raise RAGFlowAPIError(
+                f"Dataset {dataset_id!r} does not expose the expected name {name!r}"
+            )
+        actual_embedding = dataset.get("embedding_model")
+        if actual_embedding != embedding_model:
+            raise RAGFlowAPIError(
+                f"Dataset {name!r} uses embedding model {actual_embedding!r}, "
+                f"not configured model {embedding_model!r}"
+            )
+        actual_chunk_method = dataset.get("chunk_method")
+        if actual_chunk_method != chunk_method:
+            raise RAGFlowAPIError(
+                f"Dataset {name!r} uses chunk method {actual_chunk_method!r}, "
+                f"not configured method {chunk_method!r}"
+            )
+        if description is not None and dataset.get("description") != description:
+            raise RAGFlowAPIError(
+                f"Dataset {name!r} provenance description does not match; "
+                "use a new versioned dataset name"
+            )
+        if parser_config is not None:
+            actual_parser = dataset.get("parser_config")
+            if not isinstance(actual_parser, Mapping):
+                raise RAGFlowAPIError(
+                    f"Dataset {name!r} does not expose parser_config; "
+                    "use a new versioned dataset name"
+                )
+            mismatch = _configuration_mismatch(
+                actual_parser,
+                parser_config,
+                prefix="parser_config",
+            )
+            if mismatch:
+                raise RAGFlowAPIError(
+                    f"Dataset {name!r} parser configuration mismatch: {mismatch}; "
+                    "use a new versioned dataset name"
+                )
+
     def create_dataset(
         self,
         name: str,
@@ -298,7 +471,12 @@ class RAGFlowClient:
             payload["description"] = description
         if parser_config is not None:
             payload["parser_config"] = dict(parser_config)
-        body, _ = self._request_json("POST", "datasets", json=payload)
+        body, _ = self._request_json_with(
+            self._mutation_http,
+            "POST",
+            "datasets",
+            json=payload,
+        )
         data = body.get("data")
         if not isinstance(data, dict) or not data.get("id"):
             raise RAGFlowAPIError("RAGFlow create dataset response is missing data.id")
@@ -315,30 +493,65 @@ class RAGFlowClient:
     ) -> tuple[dict[str, Any], bool]:
         matches = [
             item
-            for item in self.list_datasets(name=name)
+            for item in self.list_all_datasets()
             if str(item.get("name", "")).casefold() == name.casefold()
         ]
         if len(matches) > 1:
             raise RAGFlowAPIError(f"Multiple RAGFlow datasets have the name {name!r}")
         if matches:
             existing = matches[0]
-            actual_embedding = str(existing.get("embedding_model") or "")
-            if actual_embedding and actual_embedding != embedding_model:
-                raise RAGFlowAPIError(
-                    f"Dataset {name!r} uses embedding model {actual_embedding!r}, "
-                    f"not configured model {embedding_model!r}"
-                )
+            self._validate_dataset_configuration(
+                existing,
+                name=name,
+                embedding_model=embedding_model,
+                chunk_method=chunk_method,
+                parser_config=parser_config,
+                description=description,
+            )
             return existing, False
-        return (
-            self.create_dataset(
+        try:
+            created = self.create_dataset(
                 name,
                 embedding_model=embedding_model,
                 description=description,
                 chunk_method=chunk_method,
                 parser_config=parser_config,
-            ),
-            True,
+            )
+        except Exception as exc:
+            if not is_ambiguous_mutation_error(exc):
+                raise
+            # POST /datasets has no idempotency key and duplicate names may be
+            # automatically renamed.  Poll only; never replay the POST.
+            created = {}
+            for retry_number in range(1, 4):
+                matches = [
+                    item
+                    for item in self.list_all_datasets()
+                    if str(item.get("name", "")).casefold() == name.casefold()
+                ]
+                if len(matches) > 1:
+                    raise RAGFlowAPIError(
+                        f"Multiple RAGFlow datasets have the name {name!r} after create"
+                    ) from exc
+                if matches:
+                    created = matches[0]
+                    break
+                if retry_number < 3:
+                    self.sleep(float(retry_number))
+            if not created:
+                raise RAGFlowAPIError(
+                    f"Dataset creation for {name!r} had an ambiguous outcome and "
+                    "could not be reconciled; the POST was not replayed"
+                ) from exc
+        self._validate_dataset_configuration(
+            created,
+            name=name,
+            embedding_model=embedding_model,
+            chunk_method=chunk_method,
+            parser_config=parser_config,
+            description=description,
         )
+        return created, True
 
     def upload_document(
         self,
@@ -352,7 +565,8 @@ class RAGFlowClient:
         if not safe_name or safe_name != filename:
             raise ValueError("filename must be a plain file name without path components")
         blob = content.encode("utf-8") if isinstance(content, str) else content
-        body, _ = self._request_json(
+        body, _ = self._request_json_with(
+            self._mutation_http,
             "POST",
             f"datasets/{dataset_id}/documents",
             files={"file": (safe_name, blob, content_type)},
@@ -380,8 +594,11 @@ class RAGFlowClient:
                 raise ValueError("filename must be a plain file name without path components")
             blob = content.encode("utf-8") if isinstance(content, str) else content
             files.append(("file", (safe_name, blob, "text/plain; charset=utf-8")))
-        body, _ = self._request_json(
-            "POST", f"datasets/{dataset_id}/documents", files=files
+        body, _ = self._request_json_with(
+            self._mutation_http,
+            "POST",
+            f"datasets/{dataset_id}/documents",
+            files=files,
         )
         data = body.get("data")
         if not isinstance(data, list) or any(not isinstance(item, dict) for item in data):
@@ -487,7 +704,8 @@ class RAGFlowClient:
         ids = list(dict.fromkeys(document_ids))
         if not ids:
             raise ValueError("document_ids must not be empty")
-        self._request_json(
+        self._request_json_with(
+            self._mutation_http,
             "POST", f"datasets/{dataset_id}/chunks", json={"document_ids": ids}
         )
 

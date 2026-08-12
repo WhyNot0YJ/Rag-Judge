@@ -17,13 +17,18 @@ from typing import Any
 from rag_benchmark.adapters.ragflow import (
     DocumentPollingTimeout,
     DocumentStatus,
+    RAGFlowAPIError,
     RAGFlowClient,
+    is_ambiguous_mutation_error,
 )
 from rag_benchmark.io import atomic_write_json, read_json
 from rag_benchmark.models import CorpusDocument
 from rag_benchmark.settings import PROJECT_ROOT, load_yaml
 
 _SECRET_PATTERN = re.compile(r"\bsk-[A-Za-z0-9_-]{8,}\b")
+_UPLOAD_FORMAT_VERSION = "multihop-readable-text-v1"
+_CHUNK_METHOD = "naive"
+_PARSER_CONFIG: dict[str, Any] = {"chunk_token_num": 256, "delimiter": "\n"}
 
 
 def _now() -> str:
@@ -32,6 +37,39 @@ def _now() -> str:
 
 def _sha256(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _render_document(document: CorpusDocument) -> str:
+    """Render searchable provenance headers followed by the unmodified body."""
+
+    headers = [
+        f"Title: {document.title}",
+        f"Source: {document.source}",
+        f"Published: {document.published_at}",
+        f"Category: {document.category}",
+        f"Author: {document.author or ''}",
+        f"URL: {document.url}",
+    ]
+    return "\n".join([*headers, "", document.body])
+
+
+def _mapping_mismatch(
+    actual: Mapping[str, Any], expected: Mapping[str, Any], *, prefix: str
+) -> str | None:
+    for key, expected_value in expected.items():
+        path = f"{prefix}.{key}"
+        if key not in actual:
+            return f"{path} is missing"
+        actual_value = actual[key]
+        if isinstance(expected_value, Mapping):
+            if not isinstance(actual_value, Mapping):
+                return f"{path} is not an object"
+            mismatch = _mapping_mismatch(actual_value, expected_value, prefix=path)
+            if mismatch:
+                return mismatch
+        elif actual_value != expected_value:
+            return f"{path} is {actual_value!r}, expected {expected_value!r}"
+    return None
 
 
 def _normalise_run(value: Any, progress: Any = None) -> str:
@@ -183,7 +221,13 @@ class CorpusImporter:
         self._save_failures(failures)
 
     @staticmethod
-    def _metadata(document: CorpusDocument) -> dict[str, Any]:
+    def _metadata(
+        document: CorpusDocument,
+        *,
+        content_sha256: str,
+        body_sha256: str,
+        corpus_revision: str,
+    ) -> dict[str, Any]:
         return {
             "canonical_document_id": document.id,
             "source_index": document.source_index,
@@ -193,7 +237,170 @@ class CorpusImporter:
             "published_at": document.published_at,
             "category": document.category,
             "url": document.url,
+            "content_sha256": content_sha256,
+            "body_sha256": body_sha256,
+            "corpus_revision": corpus_revision,
+            "upload_format_version": _UPLOAD_FORMAT_VERSION,
         }
+
+    @staticmethod
+    def _dataset_description(dataset_lock: Mapping[str, Any]) -> str:
+        corpus_spec = dataset_lock["files"]["corpus.json"]
+        return (
+            "ragflow-multihop-benchmark "
+            f"revision={dataset_lock['revision']} "
+            f"corpus_sha256={corpus_spec['sha256']} "
+            f"upload_format={_UPLOAD_FORMAT_VERSION}"
+        )
+
+    @staticmethod
+    def _remote_name(remote: Mapping[str, Any]) -> str:
+        return str(remote.get("name") or remote.get("location") or "")
+
+    @classmethod
+    def _index_remote_documents(
+        cls,
+        remote_documents: Sequence[Mapping[str, Any]],
+    ) -> dict[str, dict[str, Any]]:
+        remote_by_name: dict[str, dict[str, Any]] = {}
+        for item in remote_documents:
+            name = cls._remote_name(item)
+            if not name:
+                raise RuntimeError("RAGFlow returned a document without name/location")
+            if name in remote_by_name:
+                raise RuntimeError(
+                    f"RAGFlow dataset contains duplicate document name {name!r}"
+                )
+            remote_by_name[name] = dict(item)
+        return remote_by_name
+
+    @staticmethod
+    def _validate_remote_document(
+        remote: Mapping[str, Any],
+        document: CorpusDocument,
+        *,
+        rendered_content: str,
+        expected_metadata: Mapping[str, Any],
+        require_metadata: bool,
+    ) -> None:
+        name = str(remote.get("name") or remote.get("location") or "")
+        if name != document.upload_filename:
+            raise RuntimeError(
+                f"RAGFlow document name is {name!r}, expected {document.upload_filename!r}"
+            )
+        expected_size = len(rendered_content.encode("utf-8"))
+        try:
+            actual_size = int(remote["size"])
+        except (KeyError, TypeError, ValueError) as exc:
+            raise RuntimeError(
+                f"RAGFlow document {name!r} does not expose a valid size"
+            ) from exc
+        if actual_size != expected_size:
+            raise RuntimeError(
+                f"RAGFlow document {name!r} size is {actual_size}, expected {expected_size}; "
+                "content provenance cannot be established"
+            )
+        if remote.get("chunk_method") != _CHUNK_METHOD:
+            raise RuntimeError(
+                f"RAGFlow document {name!r} chunk_method is "
+                f"{remote.get('chunk_method')!r}, expected {_CHUNK_METHOD!r}"
+            )
+        parser_config = remote.get("parser_config")
+        if not isinstance(parser_config, Mapping):
+            raise RuntimeError(
+                f"RAGFlow document {name!r} does not expose parser_config"
+            )
+        parser_mismatch = _mapping_mismatch(
+            parser_config,
+            _PARSER_CONFIG,
+            prefix="parser_config",
+        )
+        if parser_mismatch:
+            raise RuntimeError(f"RAGFlow document {name!r}: {parser_mismatch}")
+        metadata = remote.get("meta_fields")
+        if require_metadata or (isinstance(metadata, Mapping) and bool(metadata)):
+            if not isinstance(metadata, Mapping):
+                raise RuntimeError(
+                    f"RAGFlow document {name!r} does not expose meta_fields provenance"
+                )
+            metadata_mismatch = _mapping_mismatch(
+                metadata,
+                expected_metadata,
+                prefix="meta_fields",
+            )
+            if metadata_mismatch:
+                raise RuntimeError(
+                    f"RAGFlow document {name!r} provenance mismatch: {metadata_mismatch}"
+                )
+
+    def _reconcile_uploaded_document(
+        self,
+        dataset_id: str,
+        document: CorpusDocument,
+        *,
+        rendered_content: str,
+        expected_metadata: Mapping[str, Any],
+    ) -> dict[str, Any] | None:
+        for retry_number in range(1, 4):
+            remote_by_name = self._index_remote_documents(
+                self.client.list_all_documents(dataset_id)
+            )
+            remote = remote_by_name.get(document.upload_filename)
+            if remote is not None:
+                self._validate_remote_document(
+                    remote,
+                    document,
+                    rendered_content=rendered_content,
+                    expected_metadata=expected_metadata,
+                    require_metadata=False,
+                )
+                return remote
+            if retry_number < 3:
+                self.client.sleep(float(retry_number))
+        return None
+
+    def _upload_with_reconciliation(
+        self,
+        dataset_id: str,
+        document: CorpusDocument,
+        *,
+        rendered_content: str,
+        expected_metadata: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        """Upload once, reconciling ambiguous outcomes before one safe retry."""
+
+        for upload_attempt in range(1, 3):
+            try:
+                remote = self.client.upload_document(
+                    dataset_id,
+                    filename=document.upload_filename,
+                    content=rendered_content,
+                )
+                self._validate_remote_document(
+                    remote,
+                    document,
+                    rendered_content=rendered_content,
+                    expected_metadata=expected_metadata,
+                    require_metadata=False,
+                )
+                return remote
+            except Exception as exc:
+                if not is_ambiguous_mutation_error(exc):
+                    raise
+                reconciled = self._reconcile_uploaded_document(
+                    dataset_id,
+                    document,
+                    rendered_content=rendered_content,
+                    expected_metadata=expected_metadata,
+                )
+                if reconciled is not None:
+                    return reconciled
+                if upload_attempt == 2:
+                    raise RAGFlowAPIError(
+                        f"Upload for {document.upload_filename!r} had an ambiguous "
+                        "outcome and could not be reconciled after two bounded attempts"
+                    ) from exc
+        raise AssertionError("unreachable")
 
     @staticmethod
     def _validate_documents(documents: Sequence[CorpusDocument]) -> None:
@@ -257,26 +464,73 @@ class CorpusImporter:
         submitted = 0
         wait_ids = list(dict.fromkeys(to_wait))
         for batch in _batches(list(dict.fromkeys(to_parse)), self.parse_batch_size):
-            try:
-                self.client.parse_documents(dataset_id, batch)
-            except Exception as exc:
-                for ragflow_id in batch:
-                    document = by_ragflow_id[ragflow_id]
-                    state["documents"][document.id].update(
-                        {"status": "FAILED", "stage": "parse_submit", "updated_at": _now()}
-                    )
-                    self._record_failure(
-                        failures, document, stage="parse_submit", exc=exc
-                    )
-                self._save_state(state)
-                continue
-            submitted += len(batch)
-            wait_ids.extend(batch)
-            for ragflow_id in batch:
+            remaining = list(batch)
+            accepted: set[str] = set()
+            last_error: BaseException | None = None
+            for submit_attempt in range(1, 3):
+                try:
+                    self.client.parse_documents(dataset_id, remaining)
+                except Exception as exc:
+                    last_error = exc
+                    # A parse submission can succeed before its response is
+                    # lost, or return "already processing" when resumed.  Read
+                    # current public status before considering any replay.
+                    try:
+                        page = self.client.list_documents(
+                            dataset_id,
+                            page=1,
+                            page_size=100,
+                            document_ids=remaining,
+                        )
+                    except Exception:
+                        break
+                    returned: dict[str, str] = {
+                        str(item.get("id") or ""): _normalise_run(
+                            item.get("run"), item.get("progress")
+                        )
+                        for item in page.documents
+                    }
+                    still_unstarted: list[str] = []
+                    for ragflow_id in remaining:
+                        remote_status_name = returned.get(ragflow_id, "UNKNOWN")
+                        if remote_status_name in {"RUNNING", "DONE", "FAIL", "CANCEL"}:
+                            accepted.add(ragflow_id)
+                        else:
+                            still_unstarted.append(ragflow_id)
+                    remaining = still_unstarted
+                    if not remaining:
+                        break
+                    if not is_ambiguous_mutation_error(exc) or submit_attempt == 2:
+                        break
+                    # Only IDs explicitly observed as unstarted are safe to
+                    # submit once more.  The mutation transport itself never
+                    # retries.
+                    continue
+                else:
+                    accepted.update(remaining)
+                    remaining = []
+                    break
+
+            submitted += len(accepted)
+            wait_ids.extend(sorted(accepted))
+            for ragflow_id in accepted:
                 document = by_ragflow_id[ragflow_id]
                 state["documents"][document.id].update(
                     {"status": "RUNNING", "stage": "parse", "updated_at": _now()}
                 )
+                self._save_state(state)
+            for ragflow_id in remaining:
+                document = by_ragflow_id[ragflow_id]
+                state["documents"][document.id].update(
+                    {"status": "FAILED", "stage": "parse_submit", "updated_at": _now()}
+                )
+                self._record_failure(
+                    failures,
+                    document,
+                    stage="parse_submit",
+                    exc=last_error or RuntimeError("parse submission could not be reconciled"),
+                )
+            if remaining:
                 self._save_state(state)
 
         for batch in _batches(list(dict.fromkeys(wait_ids)), self.parse_batch_size):
@@ -304,8 +558,10 @@ class CorpusImporter:
                     )
                     self._record_failure(failures, document, stage="poll", exc=exc)
                 self._save_state(state)
-            for status in statuses.values():
-                self._apply_terminal_status(status, by_ragflow_id, state, failures)
+            for terminal_status in statuses.values():
+                self._apply_terminal_status(
+                    terminal_status, by_ragflow_id, state, failures
+                )
         return submitted
 
     def run(self, documents: Iterable[CorpusDocument]) -> ImportSummary:
@@ -314,27 +570,45 @@ class CorpusImporter:
         self._validate_documents(corpus)
         state = self._load_state()
         failures = self._load_failures()
+        dataset_lock = load_yaml("upstreams.lock.yaml")["dataset"]
+        corpus_revision = str(dataset_lock["revision"])
+        dataset_description = self._dataset_description(dataset_lock)
+        desired_state = {
+            "dataset_name": self.dataset_name,
+            "embedding_model": self.embedding_model,
+            "parser_config": {
+                "chunk_method": _CHUNK_METHOD,
+                **_PARSER_CONFIG,
+            },
+            "corpus_revision": corpus_revision,
+            "upload_format_version": _UPLOAD_FORMAT_VERSION,
+        }
+        if state["documents"]:
+            mismatch = _mapping_mismatch(state, desired_state, prefix="state")
+            if mismatch:
+                raise RuntimeError(
+                    f"Import journal provenance mismatch: {mismatch}; "
+                    "use a new versioned dataset and state file"
+                )
         dataset, created = self.client.get_or_create_dataset(
             self.dataset_name,
             embedding_model=self.embedding_model,
-            description="Pinned MultiHop-RAG corpus for reproducible retrieval evaluation",
-            chunk_method="naive",
-            parser_config={"chunk_token_num": 256, "delimiter": "\n"},
+            description=dataset_description,
+            chunk_method=_CHUNK_METHOD,
+            parser_config=_PARSER_CONFIG,
         )
         dataset_id = str(dataset["id"])
-        dataset_lock = load_yaml("upstreams.lock.yaml")["dataset"]
+        previous_dataset_id = state.get("dataset_id")
+        if previous_dataset_id and previous_dataset_id != dataset_id:
+            raise RuntimeError(
+                f"Import journal targets dataset {previous_dataset_id!r}, not {dataset_id!r}; "
+                "refusing to relabel remote provenance"
+            )
         state.update(
             {
                 "schema_version": 1,
-                "dataset_name": self.dataset_name,
                 "dataset_id": dataset_id,
-                "embedding_model": self.embedding_model,
-                "parser_config": {
-                    "chunk_method": "naive",
-                    "chunk_token_num": 256,
-                    "delimiter": "\n",
-                },
-                "corpus_revision": dataset_lock["revision"],
+                **desired_state,
                 "corpus_files": {
                     filename: {"size": spec["size"], "sha256": spec["sha256"]}
                     for filename, spec in dataset_lock["files"].items()
@@ -344,16 +618,15 @@ class CorpusImporter:
         self._save_state(state)
 
         remote_documents = self.client.list_all_documents(dataset_id)
-        remote_by_name: dict[str, dict[str, Any]] = {}
-        for remote_document in remote_documents:
-            name = str(
-                remote_document.get("name") or remote_document.get("location") or ""
+        remote_by_name = self._index_remote_documents(remote_documents)
+        expected_names = {document.upload_filename for document in corpus}
+        unexpected_names = sorted(set(remote_by_name) - expected_names)
+        if unexpected_names:
+            preview = ", ".join(repr(name) for name in unexpected_names[:5])
+            raise RuntimeError(
+                f"RAGFlow dataset contains {len(unexpected_names)} unexpected documents "
+                f"({preview}); use a clean versioned dataset"
             )
-            if not name:
-                continue
-            if name in remote_by_name:
-                raise RuntimeError(f"RAGFlow dataset contains duplicate document name {name!r}")
-            remote_by_name[name] = remote_document
 
         uploaded = 0
         reused = 0
@@ -365,7 +638,15 @@ class CorpusImporter:
             if not isinstance(record, dict):
                 record = {}
                 state["documents"][document.id] = record
-            content_hash = _sha256(document.body)
+            rendered_content = _render_document(document)
+            content_hash = _sha256(rendered_content)
+            body_hash = _sha256(document.body)
+            expected_metadata = self._metadata(
+                document,
+                content_sha256=content_hash,
+                body_sha256=body_hash,
+                corpus_revision=corpus_revision,
+            )
             previous_hash = record.get("content_sha256")
             if previous_hash and previous_hash != content_hash:
                 exc = RuntimeError(
@@ -379,22 +660,44 @@ class CorpusImporter:
             remote = remote_by_name.get(document.upload_filename)
             operation_stage = "upload"
             try:
+                newly_uploaded = remote is None
                 if remote is None:
-                    remote = self.client.upload_document(
+                    remote = self._upload_with_reconciliation(
                         dataset_id,
-                        filename=document.upload_filename,
-                        content=document.body,
+                        document,
+                        rendered_content=rendered_content,
+                        expected_metadata=expected_metadata,
                     )
                     remote_by_name[document.upload_filename] = remote
                     uploaded += 1
                 else:
                     reused += 1
                 ragflow_id = str(remote["id"])
-                by_ragflow_id[ragflow_id] = document
-                metadata_already_synced = bool(
-                    record.get("metadata_synced")
+                journal_allows_metadata_repair = bool(
+                    not record.get("metadata_synced")
                     and record.get("ragflow_document_id") == ragflow_id
                     and record.get("content_sha256") == content_hash
+                    and record.get("body_sha256") == body_hash
+                )
+                self._validate_remote_document(
+                    remote,
+                    document,
+                    rendered_content=rendered_content,
+                    expected_metadata=expected_metadata,
+                    require_metadata=not (
+                        newly_uploaded or journal_allows_metadata_repair
+                    ),
+                )
+                by_ragflow_id[ragflow_id] = document
+                remote_metadata = remote.get("meta_fields")
+                metadata_already_synced = bool(
+                    isinstance(remote_metadata, Mapping)
+                    and _mapping_mismatch(
+                        remote_metadata,
+                        expected_metadata,
+                        prefix="meta_fields",
+                    )
+                    is None
                 )
                 record.update(
                     {
@@ -402,6 +705,9 @@ class CorpusImporter:
                         "upload_filename": document.upload_filename,
                         "ragflow_document_id": ragflow_id,
                         "content_sha256": content_hash,
+                        "body_sha256": body_hash,
+                        "upload_size_bytes": len(rendered_content.encode("utf-8")),
+                        "upload_format_version": _UPLOAD_FORMAT_VERSION,
                         "attempts": int(record.get("attempts", 0)) + 1,
                         "status": _normalise_run(remote.get("run"), remote.get("progress")),
                         "stage": "metadata",
@@ -417,7 +723,7 @@ class CorpusImporter:
                     self.client.update_document(
                         dataset_id,
                         ragflow_id,
-                        metadata=self._metadata(document),
+                        metadata=expected_metadata,
                     )
                 record["metadata_synced"] = True
                 record["updated_at"] = _now()
@@ -458,6 +764,63 @@ class CorpusImporter:
             state,
             failures,
         )
+
+        # Re-read authoritative public fields after every mutation.  A clean
+        # import is only possible when the remote corpus is exactly the pinned
+        # corpus: no auto-renamed extras, no missing files, and complete
+        # content/configuration metadata provenance for every document.
+        final_remote_by_name = self._index_remote_documents(
+            self.client.list_all_documents(dataset_id)
+        )
+        final_unexpected = sorted(set(final_remote_by_name) - expected_names)
+        if final_unexpected:
+            preview = ", ".join(repr(name) for name in final_unexpected[:5])
+            raise RuntimeError(
+                f"RAGFlow dataset contains unexpected documents after import ({preview}); "
+                "use a clean versioned dataset"
+            )
+        for document in corpus:
+            remote = final_remote_by_name.get(document.upload_filename)
+            rendered_content = _render_document(document)
+            expected_metadata = self._metadata(
+                document,
+                content_sha256=_sha256(rendered_content),
+                body_sha256=_sha256(document.body),
+                corpus_revision=corpus_revision,
+            )
+            if remote is None:
+                record = state["documents"][document.id]
+                record.update(
+                    {"status": "FAILED", "stage": "reconcile", "updated_at": _now()}
+                )
+                if document.id not in failures:
+                    self._record_failure(
+                        failures,
+                        document,
+                        stage="reconcile",
+                        exc="Expected document is missing from RAGFlow after import",
+                    )
+                continue
+            try:
+                self._validate_remote_document(
+                    remote,
+                    document,
+                    rendered_content=rendered_content,
+                    expected_metadata=expected_metadata,
+                    require_metadata=True,
+                )
+            except Exception as exc:
+                record = state["documents"][document.id]
+                record.update(
+                    {"status": "FAILED", "stage": "reconcile", "updated_at": _now()}
+                )
+                if document.id not in failures:
+                    self._record_failure(
+                        failures,
+                        document,
+                        stage="reconcile",
+                        exc=exc,
+                    )
         self._save_failures(failures)
 
         corpus_ids = {document.id for document in corpus}

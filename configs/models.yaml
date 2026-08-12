@@ -24,7 +24,7 @@ bailian:
     instruct: Given a web search query, retrieve relevant passages that answer the query.
 ragflow:
   base_url: ${RAGFLOW_BASE_URL:-http://localhost:9380}
-  dataset_name: ${RAGFLOW_DATASET_NAME:-multihop-rag-benchmark-v1}
+  dataset_name: ${RAGFLOW_DATASET_NAME:-multihop-rag-benchmark-v2}
   embedding_model: ${RAGFLOW_EMBEDDING_MODEL:-qwen3.7-text-embedding@OpenAI-API-Compatible}
   rerank_id: ${RAGFLOW_RERANK_ID}
 http:
