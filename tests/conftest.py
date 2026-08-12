@@ -20,6 +20,7 @@ from rag_benchmark.settings import (
     load_yaml,
     resolve_bailian_endpoints,
 )
+from rag_benchmark.setup_eval import resolve_eval_python
 
 
 class _FailOnSkip:
@@ -188,7 +189,7 @@ def multihop_adapter() -> MultiHopAdapter:
 @pytest.fixture(scope="session")
 def ragchecker_python(bailian_configuration: BailianEndpoints) -> Path:
     del bailian_configuration
-    configured = os.getenv("RAGCHECKER_PYTHON", "").strip()
+    configured = resolve_eval_python() or ""
     if not configured:
         pytest.skip("RAGChecker smoke requires RAGCHECKER_PYTHON")
     executable = Path(configured).expanduser()

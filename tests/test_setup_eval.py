@@ -50,3 +50,24 @@ def test_setup_eval_rejects_a_target_outside_the_project(
 
     with pytest.raises(RuntimeError, match="inside the project"):
         setup_eval.setup_eval_environment(tmp_path / "outside")
+
+
+def test_resolve_eval_python_prefers_explicit_configuration(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("RAGCHECKER_PYTHON", "environment-worker")
+
+    assert setup_eval.resolve_eval_python("explicit-worker") == "explicit-worker"
+    assert setup_eval.resolve_eval_python() == "environment-worker"
+
+
+def test_resolve_eval_python_auto_detects_managed_environment(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("RAGCHECKER_PYTHON", raising=False)
+    monkeypatch.setattr(setup_eval, "PROJECT_ROOT", tmp_path)
+    executable = setup_eval.default_eval_python()
+    executable.parent.mkdir(parents=True)
+    executable.touch()
+
+    assert setup_eval.resolve_eval_python() == str(executable.resolve())

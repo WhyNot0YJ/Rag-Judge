@@ -18,6 +18,22 @@ def _eval_python(environment: Path) -> Path:
     return environment / relative
 
 
+def default_eval_python() -> Path:
+    """Return the platform-specific interpreter for the managed eval environment."""
+
+    return _eval_python(PROJECT_ROOT / ".venv-eval")
+
+
+def resolve_eval_python(configured: str | None = None) -> str | None:
+    """Resolve an explicit worker or auto-detect the managed eval environment."""
+
+    value = (configured if configured is not None else os.getenv("RAGCHECKER_PYTHON", "")).strip()
+    if value:
+        return value
+    candidate = default_eval_python()
+    return str(candidate.resolve()) if candidate.is_file() else None
+
+
 def _run(command: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
     completed = subprocess.run(
         command,
@@ -96,4 +112,9 @@ if __name__ == "__main__":
     raise SystemExit(main())
 
 
-__all__ = ["main", "setup_eval_environment"]
+__all__ = [
+    "default_eval_python",
+    "main",
+    "resolve_eval_python",
+    "setup_eval_environment",
+]

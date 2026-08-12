@@ -1,16 +1,45 @@
-# Integration-only port override. The official v0.26.4 services and images are
-# unchanged; MySQL/Redis stay reachable on the private Compose network but are
-# not published because this workstation already uses host ports 3306/6379.
+# Integration-only hardening for the pinned upstream Compose definition.
+#
+# The explicit project name prevents the upstream directory name ("docker") from
+# becoming a shared, collision-prone Compose namespace.  Docker Compose 2.24.4+
+# is required for !reset/!override; ``rag_benchmark.ops check`` enforces it.
+name: ragflow-multihop-benchmark
+
 services:
+  # Infrastructure remains reachable only on the private Compose network.
+  es01:
+    ports: !reset []
+  opensearch01:
+    ports: !reset []
+  infinity:
+    ports: !reset []
+  oceanbase:
+    ports: !reset []
+  seekdb:
+    ports: !reset []
+  sandbox-executor-manager:
+    ports: !reset []
   mysql:
+    ports: !reset []
+  minio:
     ports: !reset []
   redis:
     ports: !reset []
+  nats:
+    ports: !reset []
+  tei-cpu:
+    ports: !reset []
+  tei-gpu:
+    ports: !reset []
+  kibana:
+    ports: !reset []
+
+  # Only the UI and public API are published, and only on IPv4 loopback.
   ragflow-cpu:
     ports: !override
-      - "80:80"
-      - "9380:9380"
-      - "9381:9381"
-      - "9382:9382"
-      - "9383:9383"
-      - "9384:9384"
+      - "127.0.0.1:80:80"
+      - "127.0.0.1:9380:9380"
+  ragflow-gpu:
+    ports: !override
+      - "127.0.0.1:80:80"
+      - "127.0.0.1:9380:9380"
