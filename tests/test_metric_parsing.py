@@ -4,6 +4,8 @@ import sys
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 from rag_benchmark.adapters.ragchecker import (
     GENERATOR_METRICS,
     METRIC_GROUPS,
@@ -154,6 +156,36 @@ def test_high_level_evaluation_checkpoints_and_resumes_shards(tmp_path: Path) ->
     assert worker.calls == 2
     assert second["metadata"]["resumed_shards"] == 2
     assert read_json(output_path)["metrics"] == second["metrics"]
+
+
+def test_resume_recomputes_shards_when_evaluator_implementation_changes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import rag_benchmark.evaluation.ragchecker as ragchecker_module
+
+    worker = _FakeWorker()
+    output_path = tmp_path / "implementation.ragchecker.json"
+    records = [_record(0)]
+    monkeypatch.setattr(ragchecker_module, "_implementation_sha256", lambda: "old-tree")
+    evaluate_ragchecker(
+        records,
+        experiment="e2_hybrid",
+        output_path=output_path,
+        worker_runner=worker,
+    )
+    monkeypatch.setattr(ragchecker_module, "_implementation_sha256", lambda: "new-tree")
+
+    result = evaluate_ragchecker(
+        records,
+        experiment="e2_hybrid",
+        output_path=output_path,
+        worker_runner=worker,
+        resume=True,
+    )
+
+    assert worker.calls == 2
+    assert result["metadata"]["resumed_shards"] == 0
+    assert result["metadata"]["implementation_sha256"] == "new-tree"
 
 
 def test_closed_book_worker_only_receives_overall_metrics(tmp_path: Path) -> None:

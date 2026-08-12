@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import hashlib
 import io
 import json
 import math
@@ -20,6 +21,7 @@ from typing import Any
 import psutil  # type: ignore[import-untyped]
 import yaml  # type: ignore[import-untyped]
 
+from rag_benchmark.adapters.multihop import MultiHopAdapter
 from rag_benchmark.adapters.ragchecker import METRIC_GROUPS, parse_ragchecker_metrics
 from rag_benchmark.evaluation.answer import aggregate_answer_scores
 from rag_benchmark.evaluation.regression import compare_summaries
@@ -39,7 +41,7 @@ from rag_benchmark.reporting.bad_cases import (
     is_real_rag_experiment,
 )
 from rag_benchmark.reporting.plots import generate_figures
-from rag_benchmark.settings import PROJECT_ROOT
+from rag_benchmark.settings import DEFAULT_EXTERNAL_DIR, PROJECT_ROOT, load_local_env
 
 ExperimentSources = Mapping[str, str | Path | Sequence[str | Path]]
 
@@ -73,7 +75,31 @@ def _display_path(path: Path) -> str:
     try:
         return resolved.relative_to(PROJECT_ROOT.resolve()).as_posix()
     except ValueError:
-        return str(resolved)
+        # Reports are publication artifacts. Do not serialize a contributor's
+        # home/workspace path when an explicitly supplied artifact lives
+        # outside this checkout.
+        return f"<external>/{resolved.name}"
+
+
+def _portable_metadata(value: Any, *, key: str = "") -> Any:
+    """Remove machine-local paths from nested public report metadata."""
+
+    if isinstance(value, Mapping):
+        return {
+            str(item_key): _portable_metadata(item_value, key=str(item_key))
+            for item_key, item_value in value.items()
+            if str(item_key).lower() not in {"path", "external_dir"}
+        }
+    if isinstance(value, list):
+        return [_portable_metadata(item, key=key) for item in value]
+    lowered = key.lower()
+    is_path_field = lowered in {"ragchecker_output", "shard_directory"} or any(
+        marker in lowered
+        for marker in ("artifact", "directory", "output_path", "input_path", "source_path")
+    )
+    if isinstance(value, str) and is_path_field:
+        return _display_path(Path(value))
+    return value
 
 
 def _load_latest_jsonl(path: Path) -> list[dict[str, Any]]:
@@ -105,7 +131,9 @@ def load_result_artifacts(
             try:
                 records = _load_latest_jsonl(path)
             except (OSError, ValueError, json.JSONDecodeError) as exc:
-                errors[experiment].append(f"{_display_path(path)}: {type(exc).__name__}: {exc}")
+                errors[experiment].append(
+                    f"{_display_path(path)}: {type(exc).__name__}: artifact could not be loaded"
+                )
                 continue
             for record in records:
                 actual = record.get("experiment")
@@ -119,10 +147,21 @@ def load_result_artifacts(
     return records_by_experiment, sources, errors
 
 
-def discover_result_artifacts(results_dir: Path) -> dict[str, list[Path]]:
-    """Discover JSONL result files by reading their declared experiment."""
+def discover_result_artifacts(
+    results_dir: Path,
+    *,
+    exclude_experiments: Sequence[str] = (),
+) -> dict[str, list[Path]]:
+    """Discover one unambiguous JSONL artifact per experiment.
+
+    Recursive discovery is convenient for an individual stage directory, but
+    unsafe across smoke/validation/small or historical ablations. Fail closed
+    instead of merging scientific runs that happen to share sample IDs.
+    """
 
     discovered: dict[str, list[Path]] = {}
+    excluded = set(exclude_experiments)
+    artifact_directories: set[Path] = set()
     if not results_dir.exists():
         return discovered
     for path in sorted(results_dir.rglob("*.jsonl")):
@@ -131,11 +170,32 @@ def discover_result_artifacts(results_dir: Path) -> dict[str, list[Path]]:
             continue
         try:
             records = _load_latest_jsonl(path)
-        except (OSError, ValueError, json.JSONDecodeError):
-            continue
+        except (OSError, ValueError, json.JSONDecodeError) as exc:
+            raise RuntimeError(f"Invalid benchmark artifact {_display_path(path)}: {exc}") from exc
+        if not records:
+            raise RuntimeError(f"Empty benchmark artifact: {_display_path(path)}")
         experiments = {str(record.get("experiment")) for record in records if record.get("experiment")}
-        if len(experiments) == 1:
-            discovered.setdefault(experiments.pop(), []).append(path)
+        if len(experiments) != 1:
+            raise RuntimeError(
+                f"Benchmark artifact {_display_path(path)} must declare exactly one experiment"
+            )
+        experiment = experiments.pop()
+        if experiment in excluded:
+            continue
+        previous = discovered.get(experiment)
+        if previous:
+            raise RuntimeError(
+                f"Ambiguous artifacts for {experiment!r} under {results_dir}: "
+                f"{previous[0]} and {path}; select one stage/run directory explicitly"
+            )
+        discovered[experiment] = [path]
+        artifact_directories.add(path.resolve().parent)
+    if len(artifact_directories) > 1:
+        directories = ", ".join(sorted(_display_path(path) for path in artifact_directories))
+        raise RuntimeError(
+            "Benchmark discovery crossed multiple stage/run directories: "
+            f"{directories}; pass one stage/run directory"
+        )
     return discovered
 
 
@@ -143,11 +203,20 @@ def _ragchecker_metadata_path(path: Path) -> Path:
     return path.with_name(f"{path.stem}.metadata.json")
 
 
-def discover_ragchecker_artifacts(directory: Path) -> dict[str, Path]:
+def discover_ragchecker_artifacts(
+    directory: Path,
+    *,
+    exclude_experiments: Sequence[str] = (),
+) -> dict[str, Path]:
     discovered: dict[str, Path] = {}
+    excluded = set(exclude_experiments)
+    artifact_directories: set[Path] = set()
     if not directory.exists():
         return discovered
     for metadata_path in sorted(directory.rglob("*.metadata.json")):
+        lowered_parts = {part.lower() for part in metadata_path.parts}
+        if "shards" in lowered_parts or ".stability.repeat-" in metadata_path.name:
+            continue
         try:
             metadata = read_json(metadata_path)
         except (OSError, ValueError, json.JSONDecodeError):
@@ -161,7 +230,23 @@ def discover_ragchecker_artifacts(directory: Path) -> dict[str, Path]:
             else metadata_path.with_name(metadata_path.name.removesuffix(".metadata.json") + ".json")
         )
         if candidate.exists():
-            discovered[str(metadata["experiment"])] = candidate
+            experiment = str(metadata["experiment"])
+            if experiment in excluded:
+                continue
+            previous = discovered.get(experiment)
+            if previous is not None and previous.resolve() != candidate.resolve():
+                raise RuntimeError(
+                    f"Ambiguous RAGChecker artifacts for {experiment!r} under {directory}: "
+                    f"{previous} and {candidate}; select one stage/run directory explicitly"
+                )
+            discovered[experiment] = candidate
+            artifact_directories.add(candidate.resolve().parent)
+    if len(artifact_directories) > 1:
+        directories = ", ".join(sorted(_display_path(path) for path in artifact_directories))
+        raise RuntimeError(
+            "RAGChecker discovery crossed multiple stage/run directories: "
+            f"{directories}; pass one stage/run directory"
+        )
     return discovered
 
 
@@ -185,7 +270,9 @@ def load_ragchecker_artifacts(
             payloads[experiment] = payload
         except (OSError, ValueError, json.JSONDecodeError) as exc:
             payloads[experiment] = None
-            errors[experiment].append(f"{_display_path(path)}: {type(exc).__name__}: {exc}")
+            errors[experiment].append(
+                f"{_display_path(path)}: {type(exc).__name__}: artifact could not be loaded"
+            )
         metadata_path = _ragchecker_metadata_path(path)
         try:
             metadata = read_json(metadata_path)
@@ -243,7 +330,7 @@ def _aggregate_ragchecker(
             "metrics": empty,
             "query_count": 0,
             "errors": list(errors),
-            "metadata": dict(metadata or {}),
+            "metadata": _portable_metadata(dict(metadata or {})),
             "stability": stability,
         }
     metrics = parse_ragchecker_metrics(payload)
@@ -258,7 +345,7 @@ def _aggregate_ragchecker(
         "metrics": metrics,
         "query_count": query_count,
         "errors": list(errors),
-        "metadata": dict(metadata or {}),
+        "metadata": _portable_metadata(dict(metadata or {})),
         "stability": stability,
     }
 
@@ -273,7 +360,7 @@ def _load_stability(metadata: Mapping[str, Any] | None) -> dict[str, Any]:
         return {
             "status": "invalid_artifact",
             "artifact": _display_path(path),
-            "error": f"{type(exc).__name__}: {exc}",
+            "error": f"{type(exc).__name__}: artifact could not be loaded",
         }
     if not isinstance(payload, Mapping):
         return {
@@ -651,6 +738,143 @@ def _default_versions() -> dict[str, Any]:
     return versions
 
 
+def _current_upstream_integrity() -> dict[str, Any]:
+    """Read-only final integrity check with publication-safe metadata."""
+
+    lock = _load_yaml_mapping(PROJECT_ROOT / "upstreams.lock.yaml")
+    repositories = lock.get("repositories") if isinstance(lock, Mapping) else None
+    if not isinstance(repositories, Mapping):
+        return {
+            "status": "unavailable",
+            "all_clean_and_locked": False,
+            "repositories": {},
+            "reason": "upstreams.lock.yaml is missing or invalid",
+        }
+    output: dict[str, Any] = {}
+    all_clean_and_locked = True
+    for name, raw_spec in repositories.items():
+        spec = raw_spec if isinstance(raw_spec, Mapping) else {}
+        directory = DEFAULT_EXTERNAL_DIR / str(spec.get("directory", name))
+        expected = str(spec.get("commit") or "")
+        present = (directory / ".git").is_dir()
+        actual: str | None = None
+        clean = False
+        locked = False
+        if present:
+            status = subprocess.run(
+                ["git", "-C", str(directory), "status", "--porcelain"],
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            diff = subprocess.run(
+                ["git", "-C", str(directory), "diff", "--exit-code"],
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            actual = _git_commit(directory)
+            clean = status.returncode == 0 and not status.stdout.strip() and diff.returncode == 0
+            locked = bool(expected) and actual == expected
+        record = {
+            "present": present,
+            "expected_commit": expected or None,
+            "actual_commit": actual,
+            "locked": locked,
+            "clean": clean,
+            "modified": not clean,
+        }
+        output[str(name)] = record
+        all_clean_and_locked = all_clean_and_locked and present and clean and locked
+    return {
+        "status": "pass" if all_clean_and_locked else "fail",
+        "all_clean_and_locked": all_clean_and_locked,
+        "repositories": output,
+    }
+
+
+def _current_dataset_validation() -> dict[str, Any]:
+    """Validate the checksum-pinned dataset without mutating either upstream."""
+
+    lock = _load_yaml_mapping(PROJECT_ROOT / "upstreams.lock.yaml")
+    dataset = lock.get("dataset") if isinstance(lock, Mapping) else None
+    revision = dataset.get("revision") if isinstance(dataset, Mapping) else None
+    if not revision:
+        return {
+            "status": "unavailable",
+            "valid": False,
+            "official_complete": False,
+            "reason": "Pinned dataset revision is unavailable",
+        }
+    root = PROJECT_ROOT / "data" / "raw" / "multihop" / str(revision)
+    qa_path = root / "MultiHopRAG.json"
+    corpus_path = root / "corpus.json"
+    if not qa_path.is_file() or not corpus_path.is_file():
+        return {
+            "status": "unavailable",
+            "valid": False,
+            "official_complete": False,
+            "reason": "Pinned dataset files are not bootstrapped",
+        }
+    files = dataset.get("files") if isinstance(dataset, Mapping) else None
+    if not isinstance(files, Mapping):
+        return {
+            "status": "unavailable",
+            "valid": False,
+            "official_complete": False,
+            "reason": "Pinned dataset checksums are unavailable",
+        }
+    checksum_status: dict[str, Any] = {}
+    for filename, raw_spec in files.items():
+        spec = raw_spec if isinstance(raw_spec, Mapping) else {}
+        path = root / str(filename)
+        digest = hashlib.sha256()
+        if not path.is_file():
+            checksum_status[str(filename)] = {"verified": False, "reason": "missing"}
+            continue
+        with path.open("rb") as stream:
+            for block in iter(lambda: stream.read(1024 * 1024), b""):
+                digest.update(block)
+        expected_size = spec.get("size")
+        expected_sha = spec.get("sha256")
+        checksum_status[str(filename)] = {
+            "verified": path.stat().st_size == expected_size and digest.hexdigest() == expected_sha,
+            "size": path.stat().st_size,
+            "sha256": digest.hexdigest(),
+        }
+    if not checksum_status or not all(
+        isinstance(item, Mapping) and item.get("verified") is True
+        for item in checksum_status.values()
+    ):
+        return {
+            "status": "fail",
+            "valid": False,
+            "official_complete": False,
+            "reason": "Pinned dataset checksum verification failed",
+            "files": checksum_status,
+        }
+    try:
+        validation = MultiHopAdapter(qa_path, corpus_path).validate()
+    except (OSError, TypeError, ValueError) as exc:
+        return {
+            "status": "fail",
+            "valid": False,
+            "official_complete": False,
+            "reason": f"{type(exc).__name__}: {exc}",
+        }
+    output = dict(validation)
+    output["status"] = (
+        "pass" if validation.get("valid") is True and validation.get("official_complete") is True else "fail"
+    )
+    report_path = PROJECT_ROOT / "reports" / "dataset_validation.md"
+    if report_path.is_file():
+        output["report_artifact"] = _display_path(report_path)
+    output["files"] = checksum_status
+    return output
+
+
 def _dataset_summary(
     records_by_experiment: Mapping[str, Sequence[Mapping[str, Any]]],
     supplied: Mapping[str, Any] | None,
@@ -705,23 +929,67 @@ def _merge_context(
     records_by_experiment: Mapping[str, Sequence[Mapping[str, Any]]],
     metadata: Mapping[str, Any] | None,
     region: str | None,
+    *,
+    collect_release_integrity: bool,
 ) -> dict[str, Any]:
     supplied_environment = metadata.get("environment") if isinstance(metadata, Mapping) else None
     supplied_versions = metadata.get("versions") if isinstance(metadata, Mapping) else None
     supplied_dataset = metadata.get("dataset") if isinstance(metadata, Mapping) else None
+    supplied_dataset_validation = (
+        metadata.get("dataset_validation") if isinstance(metadata, Mapping) else None
+    )
+    supplied_upstream_integrity = (
+        metadata.get("upstream_integrity") if isinstance(metadata, Mapping) else None
+    )
     environment = _default_environment()
     if isinstance(supplied_environment, Mapping):
         environment.update(supplied_environment)
     versions = _default_versions()
     if isinstance(supplied_versions, Mapping):
         versions.update(supplied_versions)
+    dataset_validation = (
+        _current_dataset_validation()
+        if collect_release_integrity
+        else dict(supplied_dataset_validation)
+        if isinstance(supplied_dataset_validation, Mapping)
+        else {"status": "not_collected", "valid": None, "official_complete": None}
+    )
+    upstream_integrity = (
+        _current_upstream_integrity()
+        if collect_release_integrity
+        else dict(supplied_upstream_integrity)
+        if isinstance(supplied_upstream_integrity, Mapping)
+        else {"status": "not_collected", "all_clean_and_locked": None, "repositories": {}}
+    )
+    dataset_source = (
+        supplied_dataset
+        if isinstance(supplied_dataset, Mapping)
+        else dataset_validation
+        if isinstance(dataset_validation, Mapping)
+        else None
+    )
+    reserved = {
+        "environment",
+        "versions",
+        "dataset",
+        "dataset_validation",
+        "upstream_integrity",
+    }
+    run_metadata = {
+        str(key): value
+        for key, value in (metadata.items() if isinstance(metadata, Mapping) else ())
+        if str(key) not in reserved
+    }
     return {
         "environment": environment,
         "versions": versions,
         "dataset": _dataset_summary(
             records_by_experiment,
-            supplied_dataset if isinstance(supplied_dataset, Mapping) else None,
+            dataset_source if isinstance(dataset_source, Mapping) else None,
         ),
+        "dataset_validation": _portable_metadata(dataset_validation),
+        "upstream_integrity": _portable_metadata(upstream_integrity),
+        "run": _portable_metadata(run_metadata),
         "bailian_region": region,
     }
 
@@ -948,6 +1216,41 @@ def render_markdown(report: Mapping[str, Any]) -> str:
     ]
     for component, commit in sorted(context["versions"].items()):
         lines.append(f"| {component} | {_cell(commit)} |")
+    upstream_integrity = context.get("upstream_integrity")
+    repositories = (
+        upstream_integrity.get("repositories")
+        if isinstance(upstream_integrity, Mapping)
+        else None
+    )
+    display_names = {
+        "ragflow": "RAGFlow",
+        "multihop_rag": "MultiHop-RAG",
+        "ragchecker": "RAGChecker",
+    }
+    lines.extend(["", "## Upstream Integrity", ""])
+    if isinstance(repositories, Mapping) and repositories:
+        lines.extend(
+            [
+                "| Upstream | Expected commit | Actual commit | Locked | Modified |",
+                "|---|---|---|---|---|",
+            ]
+        )
+        for name, raw_record in sorted(repositories.items()):
+            record = raw_record if isinstance(raw_record, Mapping) else {}
+            modified = "NO" if record.get("clean") is True else "YES"
+            label = display_names.get(str(name), str(name))
+            lines.append(
+                f"| {label} | {_cell(record.get('expected_commit'))} | "
+                f"{_cell(record.get('actual_commit'))} | {_cell(record.get('locked'))} | {modified} |"
+            )
+        lines.append("")
+        for name in ("ragflow", "multihop_rag", "ragchecker"):
+            raw_record = repositories.get(name)
+            record = raw_record if isinstance(raw_record, Mapping) else {}
+            modified = "NO" if record.get("clean") is True else "YES"
+            lines.append(f"{display_names[name]} upstream modified: {modified}")
+    else:
+        lines.append("Upstream integrity was not collected for this non-release report.")
     lines.extend(
         [
             "",
@@ -966,6 +1269,10 @@ def render_markdown(report: Mapping[str, Any]) -> str:
             f"{_cell(models['rerank'])} | {_cell(models['judge'])} |"
         )
     dataset = context["dataset"]
+    dataset_validation = context.get("dataset_validation")
+    dataset_validation_status = (
+        dataset_validation.get("status") if isinstance(dataset_validation, Mapping) else None
+    )
     lines.extend(
         [
             "",
@@ -974,6 +1281,7 @@ def render_markdown(report: Mapping[str, Any]) -> str:
             f"- Queries represented in this run: `{dataset['query_count_in_run']}`",
             f"- Validated full query count: `{_cell(dataset.get('query_count'))}`",
             f"- Validated document count: `{_cell(dataset.get('document_count'))}`",
+            f"- Dataset integrity: `{_cell(dataset_validation_status)}`",
             f"- Gold evidence occurrences in this run: `{dataset['evidence_occurrences_in_run']}`",
             (
                 "- Question types in this run: `"
@@ -1190,6 +1498,163 @@ def render_markdown(report: Mapping[str, Any]) -> str:
     return "\n".join(lines) + "\n"
 
 
+def _strict_release_errors(
+    experiments: Mapping[str, Mapping[str, Any]],
+    records_by_experiment: Mapping[str, Sequence[Mapping[str, Any]]],
+    ragchecker_payloads: Mapping[str, Mapping[str, Any] | None],
+    context: Mapping[str, Any],
+    *,
+    expected_experiments: Sequence[str] | None,
+    expected_count: int | None,
+) -> list[str]:
+    errors: list[str] = []
+    if not expected_experiments:
+        errors.append("strict reporting requires at least one expected experiment")
+        expected: set[str] = set()
+    else:
+        expected = set(expected_experiments)
+        if len(expected) != len(expected_experiments):
+            errors.append("expected experiments contain duplicates")
+    if expected_count is None or expected_count <= 0:
+        errors.append("strict reporting requires a positive expected sample count")
+    actual = set(experiments)
+    if actual != expected:
+        missing = sorted(expected - actual)
+        unexpected = sorted(actual - expected)
+        errors.append(f"experiment set mismatch (missing={missing}, unexpected={unexpected})")
+
+    successful_id_sets: dict[str, set[str]] = {}
+    generator_models: set[str] = set()
+    embedding_models: set[str] = set()
+    judge_models: set[str] = set()
+    for experiment in sorted(expected & actual):
+        summary = experiments[experiment]
+        records = records_by_experiment.get(experiment, ())
+        successful = [record for record in records if record.get("status", "ok") == "ok"]
+        successful_ids = {
+            str(record.get("id"))
+            for record in successful
+            if record.get("id") not in (None, "")
+        }
+        successful_id_sets[experiment] = successful_ids
+        if summary.get("input_errors"):
+            errors.append(f"{experiment}: benchmark input errors are present")
+        if any(record.get("experiment") != experiment for record in records):
+            errors.append(f"{experiment}: benchmark rows do not all declare the expected experiment")
+        if summary.get("failed_records") != 0:
+            errors.append(f"{experiment}: failed benchmark records are present")
+        if expected_count is not None and summary.get("successful_records") != expected_count:
+            errors.append(
+                f"{experiment}: expected {expected_count} successful records, "
+                f"found {summary.get('successful_records')}"
+            )
+        if len(successful_ids) != len(successful):
+            errors.append(f"{experiment}: successful benchmark records contain missing/duplicate ids")
+
+        ragchecker = summary.get("ragchecker")
+        if not isinstance(ragchecker, Mapping):
+            errors.append(f"{experiment}: RAGChecker summary is missing")
+            continue
+        if ragchecker.get("status") != "ok" or ragchecker.get("errors"):
+            errors.append(f"{experiment}: RAGChecker evaluation is not complete")
+        if expected_count is not None and ragchecker.get("query_count") != expected_count:
+            errors.append(
+                f"{experiment}: expected {expected_count} RAGChecker rows, "
+                f"found {ragchecker.get('query_count')}"
+            )
+        stability = ragchecker.get("stability")
+        if not isinstance(stability, Mapping) or stability.get("status") != "ok":
+            errors.append(f"{experiment}: judge stability artifact is incomplete")
+
+        metrics = ragchecker.get("metrics")
+        required_groups = ("overall_metrics",) if is_closed_experiment(experiment) else tuple(METRIC_GROUPS)
+        for group in required_groups:
+            group_metrics = metrics.get(group) if isinstance(metrics, Mapping) else None
+            for metric in METRIC_GROUPS[group]:
+                if not isinstance(group_metrics, Mapping) or _finite(group_metrics.get(metric)) is None:
+                    errors.append(f"{experiment}: RAGChecker metric {group}.{metric} is missing")
+
+        payload = ragchecker_payloads.get(experiment)
+        raw_results = payload.get("results") if isinstance(payload, Mapping) else None
+        if not isinstance(raw_results, list):
+            errors.append(f"{experiment}: RAGChecker results list is missing")
+        else:
+            ragchecker_ids = [
+                str(item.get("query_id"))
+                for item in raw_results
+                if isinstance(item, Mapping) and item.get("query_id") not in (None, "")
+            ]
+            if len(ragchecker_ids) != len(raw_results) or len(ragchecker_ids) != len(set(ragchecker_ids)):
+                errors.append(f"{experiment}: RAGChecker query ids are missing or duplicated")
+            if set(ragchecker_ids) != successful_ids:
+                errors.append(f"{experiment}: RAGChecker query ids do not match benchmark ids")
+
+        metadata = ragchecker.get("metadata")
+        if not isinstance(metadata, Mapping):
+            errors.append(f"{experiment}: RAGChecker metadata is missing")
+        else:
+            if metadata.get("experiment") != experiment:
+                errors.append(f"{experiment}: RAGChecker metadata experiment does not match")
+            if expected_count is not None and metadata.get("query_count") != expected_count:
+                errors.append(f"{experiment}: RAGChecker metadata query_count does not match")
+        experiment_generators = {
+            str(record["generator_model"])
+            for record in successful
+            if record.get("generator_model") not in (None, "")
+        }
+        experiment_embeddings = {
+            str(record["embedding_model"])
+            for record in successful
+            if record.get("embedding_model") not in (None, "")
+        }
+        if len(experiment_generators) != 1:
+            errors.append(
+                f"{experiment}: generator model is missing or inconsistent: "
+                f"{sorted(experiment_generators)}"
+            )
+        else:
+            generator_models.update(experiment_generators)
+        if len(experiment_embeddings) != 1:
+            errors.append(
+                f"{experiment}: embedding model is missing or inconsistent: "
+                f"{sorted(experiment_embeddings)}"
+            )
+        else:
+            embedding_models.update(experiment_embeddings)
+        judge = metadata.get("judge") if isinstance(metadata, Mapping) else None
+        judge_model = judge.get("model") if isinstance(judge, Mapping) else None
+        if not judge_model:
+            errors.append(f"{experiment}: judge model provenance is missing")
+        else:
+            judge_models.add(str(judge_model))
+
+    if len(successful_id_sets) > 1:
+        reference_name = sorted(successful_id_sets)[0]
+        reference = successful_id_sets[reference_name]
+        for name, ids in successful_id_sets.items():
+            if ids != reference:
+                errors.append(f"{name}: question set differs from {reference_name}")
+    if len(generator_models) != 1:
+        errors.append(f"generator model is missing or not controlled: {sorted(generator_models)}")
+    if len(embedding_models) != 1:
+        errors.append(f"embedding model is missing or not controlled: {sorted(embedding_models)}")
+    if len(judge_models) != 1:
+        errors.append(f"judge model is missing or not controlled: {sorted(judge_models)}")
+
+    dataset_validation = context.get("dataset_validation")
+    if not isinstance(dataset_validation, Mapping) or not (
+        dataset_validation.get("valid") is True
+        and dataset_validation.get("official_complete") is True
+    ):
+        errors.append("official dataset validation is not complete")
+    upstream_integrity = context.get("upstream_integrity")
+    if not isinstance(upstream_integrity, Mapping) or upstream_integrity.get(
+        "all_clean_and_locked"
+    ) is not True:
+        errors.append("upstream repositories are not clean and locked")
+    return errors
+
+
 def generate_report(
     result_artifacts: ExperimentSources,
     *,
@@ -1200,15 +1665,20 @@ def generate_report(
     metadata: Mapping[str, Any] | None = None,
     max_bad_cases: int = 5,
     compare_baseline: str | Path | None = None,
+    strict: bool = False,
+    expected_experiments: Sequence[str] | None = None,
+    expected_count: int | None = None,
+    canonical_output_dir: str | Path | None = None,
 ) -> dict[str, Any]:
     """Generate report artifacts from real benchmark and RAGChecker outputs."""
 
     destination = Path(output_dir)
-    destination.mkdir(parents=True, exist_ok=True)
     records_by_experiment, sources, input_errors = load_result_artifacts(result_artifacts)
     ragchecker_sources = dict(ragchecker_artifacts or {})
     payloads, ragchecker_metadata, ragchecker_errors = load_ragchecker_artifacts(ragchecker_sources)
     all_experiments = sorted(set(records_by_experiment) | set(ragchecker_sources))
+    if not all_experiments or not any(records_by_experiment.values()):
+        raise RuntimeError("No non-empty benchmark artifacts were supplied")
     for experiment in all_experiments:
         records_by_experiment.setdefault(experiment, [])
         sources.setdefault(experiment, [])
@@ -1233,40 +1703,48 @@ def generate_report(
         )
         for experiment in all_experiments
     }
+    context = _merge_context(
+        records_by_experiment,
+        metadata,
+        selected_region,
+        collect_release_integrity=strict,
+    )
+    if strict:
+        strict_errors = _strict_release_errors(
+            experiments,
+            records_by_experiment,
+            payloads,
+            context,
+            expected_experiments=expected_experiments,
+            expected_count=expected_count,
+        )
+        if strict_errors:
+            raise RuntimeError("Strict report validation failed:\n- " + "\n- ".join(strict_errors))
+    if canonical_output_dir is not None and not strict:
+        raise ValueError("canonical_output_dir requires strict=True")
+
     bad_cases = extract_bad_cases(
         records_by_experiment,
         payloads,
         max_per_type=max_bad_cases,
     )
-    figures = generate_figures(experiments, destination / "figures")
-    report = {
+    report_base = {
         "schema_version": 1,
         "artifact_type": "ragflow_multihop_benchmark_report",
         "generated_at": _utc_now(),
-        "context": _merge_context(records_by_experiment, metadata, selected_region),
+        "release_validated": strict,
+        "context": context,
         "experiments": experiments,
         "findings": build_findings(experiments),
         "bad_cases": bad_cases,
-        "figures": {name: _display_path(Path(path)) for name, path in figures.items()},
     }
-    results_path = destination / "results.json"
-    summary_path = destination / "summary.csv"
-    report_path = destination / "final_report.md"
-    bad_cases_path = destination / "bad_cases.json"
-    atomic_write_json(results_path, report)
-    write_summary_csv(summary_path, experiments)
-    atomic_write_json(bad_cases_path, bad_cases)
-    atomic_write_text(report_path, render_markdown(report))
-    output = {
-        "report": _display_path(report_path),
-        "summary": _display_path(summary_path),
-        "results": _display_path(results_path),
-        "bad_cases": _display_path(bad_cases_path),
-        "figures": report["figures"],
-        "experiment_count": len(experiments),
-    }
+    output, _ = _write_report_bundle(destination, report_base)
+    canonical_destination = Path(canonical_output_dir) if canonical_output_dir is not None else None
+    if canonical_destination is not None and canonical_destination.resolve() != destination.resolve():
+        canonical_output, _ = _write_report_bundle(canonical_destination, report_base)
+        output["canonical"] = canonical_output
     if compare_baseline is not None:
-        comparison = compare_summaries(Path(compare_baseline), summary_path)
+        comparison = compare_summaries(Path(compare_baseline), destination / "summary.csv")
         regression_json = destination / "regression.json"
         regression_md = destination / "regression.md"
         atomic_write_json(regression_json, comparison)
@@ -1278,11 +1756,50 @@ def generate_report(
     return output
 
 
+def _write_report_bundle(
+    destination: Path,
+    report_base: Mapping[str, Any],
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    destination.mkdir(parents=True, exist_ok=True)
+    experiments = report_base["experiments"]
+    if not isinstance(experiments, Mapping):
+        raise TypeError("Report experiments must be a mapping")
+    figures = generate_figures(experiments, destination / "figures")
+    report = dict(report_base)
+    report["figures"] = {name: _display_path(Path(path)) for name, path in figures.items()}
+    results_path = destination / "results.json"
+    summary_path = destination / "summary.csv"
+    report_path = destination / "final_report.md"
+    bad_cases_path = destination / "bad_cases.json"
+    atomic_write_json(results_path, report)
+    write_summary_csv(summary_path, experiments)
+    atomic_write_json(bad_cases_path, report["bad_cases"])
+    atomic_write_text(report_path, render_markdown(report))
+    return (
+        {
+            "report": _display_path(report_path),
+            "summary": _display_path(summary_path),
+            "results": _display_path(results_path),
+            "bad_cases": _display_path(bad_cases_path),
+            "figures": report["figures"],
+            "experiment_count": len(experiments),
+        },
+        report,
+    )
+
+
 def _parse_assignment(value: str) -> tuple[str, Path]:
     experiment, separator, path = value.partition("=")
     if not separator or not experiment.strip() or not path.strip():
         raise argparse.ArgumentTypeError("Expected EXPERIMENT=PATH")
     return experiment.strip(), Path(path)
+
+
+def _require_single_artifact_directory(paths: Sequence[Path], *, label: str) -> None:
+    directories = {path.resolve().parent for path in paths}
+    if len(directories) > 1:
+        rendered = ", ".join(sorted(_display_path(path) for path in directories))
+        raise RuntimeError(f"{label} span multiple stage/run directories: {rendered}")
 
 
 def _load_cli_metadata(path: Path | None) -> Mapping[str, Any] | None:
@@ -1297,6 +1814,9 @@ def _load_cli_metadata(path: Path | None) -> Mapping[str, Any] | None:
 
 
 def main(argv: list[str] | None = None) -> None:
+    # Defaults must see the gitignored local .env. Loading it after argparse
+    # would silently ignore BAILIAN_REGION for report cost/provenance.
+    load_local_env()
     parser = argparse.ArgumentParser(description="Generate benchmark report artifacts")
     parser.add_argument("--results-dir", type=Path, default=PROJECT_ROOT / "results")
     parser.add_argument(
@@ -1320,17 +1840,48 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--metadata", type=Path)
     parser.add_argument("--max-bad-cases", type=int, default=5)
     parser.add_argument("--compare-baseline", type=Path)
+    parser.add_argument("--strict", action="store_true")
+    parser.add_argument("--expected-experiment", action="append", default=[])
+    parser.add_argument("--expected-count", type=int)
+    parser.add_argument(
+        "--canonical-output-dir",
+        type=Path,
+        help="Also publish a validated canonical report bundle (strict mode only)",
+    )
     args = parser.parse_args(argv)
 
-    result_sources: dict[str, list[Path]] = discover_result_artifacts(args.results_dir)
+    explicit_results: dict[str, Path] = {}
     for raw in args.result:
         experiment, path = _parse_assignment(raw)
-        result_sources.setdefault(experiment, []).append(path)
+        if experiment in explicit_results:
+            raise RuntimeError(f"Multiple explicit result artifacts supplied for {experiment!r}")
+        explicit_results[experiment] = path
+    result_sources = discover_result_artifacts(
+        args.results_dir,
+        exclude_experiments=tuple(explicit_results),
+    )
+    result_sources.update({name: [path] for name, path in explicit_results.items()})
+    _require_single_artifact_directory(
+        [path for paths in result_sources.values() for path in paths],
+        label="Benchmark artifacts",
+    )
+
     ragchecker_dir = args.ragchecker_dir or args.results_dir
-    ragchecker_sources: dict[str, Path] = discover_ragchecker_artifacts(ragchecker_dir)
+    explicit_ragchecker: dict[str, Path] = {}
     for raw in args.ragchecker:
         experiment, path = _parse_assignment(raw)
-        ragchecker_sources[experiment] = path
+        if experiment in explicit_ragchecker:
+            raise RuntimeError(f"Multiple explicit RAGChecker artifacts supplied for {experiment!r}")
+        explicit_ragchecker[experiment] = path
+    ragchecker_sources = discover_ragchecker_artifacts(
+        ragchecker_dir,
+        exclude_experiments=tuple(explicit_ragchecker),
+    )
+    ragchecker_sources.update(explicit_ragchecker)
+    _require_single_artifact_directory(
+        list(ragchecker_sources.values()),
+        label="RAGChecker artifacts",
+    )
 
     output = generate_report(
         result_sources,
@@ -1341,6 +1892,10 @@ def main(argv: list[str] | None = None) -> None:
         metadata=_load_cli_metadata(args.metadata),
         max_bad_cases=args.max_bad_cases,
         compare_baseline=args.compare_baseline,
+        strict=args.strict,
+        expected_experiments=args.expected_experiment or None,
+        expected_count=args.expected_count,
+        canonical_output_dir=args.canonical_output_dir,
     )
     print(json.dumps(output, ensure_ascii=False, indent=2))
 

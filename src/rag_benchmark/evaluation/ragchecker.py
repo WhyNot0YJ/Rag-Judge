@@ -29,6 +29,7 @@ from rag_benchmark.adapters.ragchecker import (
 from rag_benchmark.io import atomic_write_json, iter_jsonl, read_json
 from rag_benchmark.models import BenchmarkResult
 from rag_benchmark.settings import PROJECT_ROOT
+from rag_benchmark.setup_eval import resolve_eval_python
 
 
 def _utc_now() -> str:
@@ -106,6 +107,32 @@ def _canonical_json(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
 
 
+def _implementation_sha256() -> str:
+    """Fingerprint the runner/worker implementation and locked dependency graph."""
+
+    digest = hashlib.sha256()
+    roots = (PROJECT_ROOT / "src", PROJECT_ROOT / "configs")
+    files = [
+        path
+        for root in roots
+        for path in root.rglob("*")
+        if path.is_file() and path.suffix.lower() in {".py", ".yaml", ".yml"}
+    ]
+    files.extend(
+        path
+        for path in (PROJECT_ROOT / "pyproject.toml", PROJECT_ROOT / "uv.lock")
+        if path.is_file()
+    )
+    for path in sorted(files):
+        relative = path.relative_to(PROJECT_ROOT).as_posix().encode("utf-8")
+        content = path.read_bytes()
+        digest.update(len(relative).to_bytes(4, "big"))
+        digest.update(relative)
+        digest.update(len(content).to_bytes(8, "big"))
+        digest.update(content)
+    return digest.hexdigest()
+
+
 def _run_fingerprint(
     payload: Mapping[str, Any],
     config: RAGCheckerWorkerConfig,
@@ -118,7 +145,8 @@ def _run_fingerprint(
             "judge": config.fingerprint_dict(),
             "metric_selector": metric_selector,
             "experiment": experiment,
-            "adapter_schema_version": 1,
+            "adapter_schema_version": 2,
+            "implementation_sha256": _implementation_sha256(),
         }
     ).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()
@@ -316,7 +344,7 @@ def run_worker_subprocess(
 ) -> Mapping[str, Any]:
     """Run RAGChecker in an optional separate Python environment."""
 
-    executable = str(python_executable or os.getenv("RAGCHECKER_PYTHON") or sys.executable)
+    executable = str(python_executable or resolve_eval_python() or sys.executable)
     telemetry_path = output_path.with_name(f"{output_path.stem}.worker.json")
     command = [
         executable,
@@ -519,6 +547,7 @@ def _evaluate_once(
         "latency_ms": round(elapsed_ms, 3),
         "ragchecker_output": str(output_path.resolve()),
         "shard_directory": str(shard_directory.resolve()),
+        "implementation_sha256": _implementation_sha256(),
         "judge": _aggregate_worker_telemetry(
             telemetry_items,
             config=config,

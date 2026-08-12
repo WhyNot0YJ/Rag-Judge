@@ -5,9 +5,16 @@ import math
 from pathlib import Path
 from typing import Any
 
+import pytest
+
+import rag_benchmark.reporting.report as report_module
 from rag_benchmark.io import append_jsonl, atomic_write_json, read_json
 from rag_benchmark.reporting.bad_cases import extract_bad_cases
-from rag_benchmark.reporting.report import generate_report
+from rag_benchmark.reporting.report import (
+    discover_ragchecker_artifacts,
+    discover_result_artifacts,
+    generate_report,
+)
 
 
 def _record(
@@ -87,11 +94,22 @@ def _ragchecker(
             "metrics": metrics,
         },
     )
+    stability_path = path.with_name(f"{path.stem}.stability.json")
+    atomic_write_json(
+        stability_path,
+        {
+            "sample_size": len(sample_metrics),
+            "repeats": 2,
+            "metric_drift": {"overall_metrics.f1": {"range": 0.0}},
+            "judge": {"model": "qwen3.7-plus", "temperature": 0.0},
+        },
+    )
     atomic_write_json(
         path.with_name(f"{path.stem}.metadata.json"),
         {
             "experiment": experiment,
             "query_count": len(sample_metrics),
+            "stability_artifact": str(stability_path.resolve()),
             "judge": {
                 "model": "qwen3.7-plus",
                 "calls": len(sample_metrics) * 2,
@@ -295,3 +313,171 @@ def test_cost_chart_requires_and_uses_complete_component_telemetry(tmp_path: Pat
     assert cost["complete"] is True
     assert math.isclose(cost["estimated_total"], 0.00295)
     assert (output_dir / "figures" / "cost_comparison.png").stat().st_size > 0
+
+
+def test_discovery_refuses_to_mix_stages_for_the_same_experiment(tmp_path: Path) -> None:
+    _write_jsonl(tmp_path / "smoke/e1.jsonl", [_record("e1_vector", "q-1")])
+    _write_jsonl(tmp_path / "small/e1.jsonl", [_record("e1_vector", "q-2")])
+
+    with pytest.raises(RuntimeError, match="Ambiguous artifacts"):
+        discover_result_artifacts(tmp_path)
+
+
+def test_ragchecker_discovery_refuses_ambiguous_stages(tmp_path: Path) -> None:
+    first = _ragchecker(
+        tmp_path / "smoke/e1.ragchecker.json",
+        "e1_vector",
+        {"q-1": {"f1": 1.0}},
+    )
+    second = _ragchecker(
+        tmp_path / "small/e1.ragchecker.json",
+        "e1_vector",
+        {"q-2": {"f1": 1.0}},
+    )
+    assert first != second
+
+    with pytest.raises(RuntimeError, match="Ambiguous RAGChecker artifacts"):
+        discover_ragchecker_artifacts(tmp_path)
+
+
+def test_discovery_refuses_unique_experiments_from_different_run_directories(
+    tmp_path: Path,
+) -> None:
+    _write_jsonl(tmp_path / "smoke/e2.jsonl", [_record("e2_hybrid", "q-1")])
+    _write_jsonl(tmp_path / "small/e1.jsonl", [_record("e1_vector", "q-1")])
+
+    with pytest.raises(RuntimeError, match="multiple stage/run directories"):
+        discover_result_artifacts(tmp_path)
+
+
+def test_empty_report_input_fails_closed(tmp_path: Path) -> None:
+    with pytest.raises(RuntimeError, match="No non-empty benchmark artifacts"):
+        generate_report({}, output_dir=tmp_path / "reports", pricing_path=None)
+
+
+def test_strict_report_validates_release_and_writes_portable_canonical_bundle(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    result_path = _write_jsonl(tmp_path / "run/e1.jsonl", [_record("e1_vector", "q-1")])
+    ragchecker_path = _ragchecker(
+        tmp_path / "run/ragchecker/e1.ragchecker.json",
+        "e1_vector",
+        {"q-1": {"f1": 1.0}},
+    )
+    monkeypatch.setattr(
+        report_module,
+        "_current_dataset_validation",
+        lambda: {
+            "status": "pass",
+            "valid": True,
+            "official_complete": True,
+            "queries": {"count": 2556, "question_types": {"inference_query": 2556}},
+            "documents": {"count": 609},
+            "evidence": {"count": 6084},
+        },
+    )
+    monkeypatch.setattr(
+        report_module,
+        "_current_upstream_integrity",
+        lambda: {
+            "status": "pass",
+            "all_clean_and_locked": True,
+            "repositories": {
+                name: {
+                    "expected_commit": f"{name}-sha",
+                    "actual_commit": f"{name}-sha",
+                    "locked": True,
+                    "clean": True,
+                    "modified": False,
+                }
+                for name in ("ragflow", "multihop_rag", "ragchecker")
+            },
+        },
+    )
+
+    output = generate_report(
+        {"e1_vector": result_path},
+        ragchecker_artifacts={"e1_vector": ragchecker_path},
+        output_dir=tmp_path / "reports/run",
+        pricing_path=None,
+        strict=True,
+        expected_experiments=("e1_vector",),
+        expected_count=1,
+        canonical_output_dir=tmp_path / "reports/canonical",
+    )
+
+    assert output["canonical"]["experiment_count"] == 1
+    canonical_json = tmp_path / "reports/canonical/results.json"
+    payload_text = canonical_json.read_text(encoding="utf-8")
+    assert str(tmp_path.resolve()) not in payload_text
+    payload = read_json(canonical_json)
+    assert payload["release_validated"] is True
+    assert payload["context"]["dataset_validation"]["status"] == "pass"
+    markdown = (tmp_path / "reports/canonical/final_report.md").read_text(encoding="utf-8")
+    assert "RAGFlow upstream modified: NO" in markdown
+    assert "MultiHop-RAG upstream modified: NO" in markdown
+    assert "RAGChecker upstream modified: NO" in markdown
+
+
+def test_strict_report_rejects_incomplete_ragchecker_query_set(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    result_path = _write_jsonl(
+        tmp_path / "run/e1.jsonl",
+        [_record("e1_vector", "q-1"), _record("e1_vector", "q-2")],
+    )
+    ragchecker_path = _ragchecker(
+        tmp_path / "run/ragchecker/e1.ragchecker.json",
+        "e1_vector",
+        {"q-1": {"f1": 1.0}},
+    )
+    monkeypatch.setattr(
+        report_module,
+        "_current_dataset_validation",
+        lambda: {"valid": True, "official_complete": True},
+    )
+    monkeypatch.setattr(
+        report_module,
+        "_current_upstream_integrity",
+        lambda: {"all_clean_and_locked": True, "repositories": {}},
+    )
+
+    with pytest.raises(RuntimeError, match="expected 2 RAGChecker rows"):
+        generate_report(
+            {"e1_vector": result_path},
+            ragchecker_artifacts={"e1_vector": ragchecker_path},
+            output_dir=tmp_path / "reports",
+            pricing_path=None,
+            strict=True,
+            expected_experiments=("e1_vector",),
+            expected_count=2,
+        )
+    assert not (tmp_path / "reports/results.json").exists()
+
+
+def test_report_main_loads_local_env_before_region_default(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    captured: dict[str, Any] = {}
+
+    def load_env() -> None:
+        monkeypatch.setenv("BAILIAN_REGION", "cn-beijing")
+
+    def generate(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        captured.update(kwargs)
+        return {"experiment_count": 1}
+
+    monkeypatch.delenv("BAILIAN_REGION", raising=False)
+    monkeypatch.setattr(report_module, "load_local_env", load_env)
+    monkeypatch.setattr(report_module, "discover_result_artifacts", lambda *args, **kwargs: {})
+    monkeypatch.setattr(report_module, "discover_ragchecker_artifacts", lambda *args, **kwargs: {})
+    monkeypatch.setattr(report_module, "generate_report", generate)
+
+    report_module.main(
+        ["--results-dir", str(tmp_path / "run"), "--output-dir", str(tmp_path / "reports")]
+    )
+
+    assert captured["region"] == "cn-beijing"
