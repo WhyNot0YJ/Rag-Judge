@@ -22,6 +22,46 @@ from rag_benchmark.settings import (
 )
 
 
+class _FailOnSkip:
+    """Turn credential-driven skips into a failing live release gate."""
+
+    def __init__(self) -> None:
+        self.skipped: list[str] = []
+
+    def pytest_runtest_logreport(self, report: pytest.TestReport) -> None:
+        if report.skipped:
+            self.skipped.append(report.nodeid)
+
+    def pytest_sessionfinish(
+        self, session: pytest.Session, exitstatus: int | pytest.ExitCode
+    ) -> None:
+        if self.skipped and exitstatus == pytest.ExitCode.OK:
+            session.exitstatus = pytest.ExitCode.TESTS_FAILED
+
+    def pytest_terminal_summary(self, terminalreporter: Any) -> None:
+        if self.skipped:
+            terminalreporter.write_sep(
+                "=",
+                f"live gate failed: {len(self.skipped)} test(s) skipped",
+                red=True,
+                bold=True,
+            )
+
+
+def pytest_addoption(parser: pytest.Parser) -> None:
+    parser.addoption(
+        "--require-live",
+        action="store_true",
+        default=False,
+        help="Fail the test session when any selected live test is skipped.",
+    )
+
+
+def pytest_configure(config: pytest.Config) -> None:
+    if config.getoption("--require-live"):
+        config.pluginmanager.register(_FailOnSkip(), "rag-benchmark-fail-on-skip")
+
+
 def _configured(name: str) -> bool:
     return bool(os.getenv(name, "").strip())
 
@@ -121,8 +161,12 @@ def ragflow_import_state() -> dict[str, Any]:
         for value in documents.values()
         if isinstance(value, dict) and str(value.get("status", "")).upper() == "DONE"
     ]
-    if not completed:
-        pytest.skip("RAGFlow importer state has no successfully parsed documents")
+    expected = int(load_yaml("configs/benchmark.yaml")["dataset"]["expected_documents"])
+    if len(documents) != expected or len(completed) != expected:
+        pytest.skip(
+            "knowledge retrieval requires a complete import: "
+            f"expected {expected} DONE documents, found {len(completed)}/{len(documents)}"
+        )
     return state
 
 

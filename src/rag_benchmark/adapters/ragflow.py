@@ -18,7 +18,7 @@ import httpx
 from rag_benchmark.adapters.http import HTTPRequestError, SyncHTTPClient
 from rag_benchmark.models import RetrievedContext
 from rag_benchmark.retry import RetryPolicy
-from rag_benchmark.settings import env_float, env_int, load_local_env
+from rag_benchmark.settings import env_float, env_int, load_local_env, load_yaml
 
 
 class RAGFlowAPIError(RuntimeError):
@@ -102,10 +102,17 @@ _TERMINAL_STATUSES = {"DONE", "FAIL", "CANCEL"}
 
 
 def _default_retry_policy() -> RetryPolicy:
+    configured = load_yaml("configs/models.yaml").get("http", {})
     return RetryPolicy(
-        max_retries=env_int("HTTP_MAX_RETRIES", 4),
-        initial_seconds=env_float("HTTP_BACKOFF_INITIAL_SECONDS", 1.0),
-        max_seconds=env_float("HTTP_BACKOFF_MAX_SECONDS", 16.0),
+        max_retries=env_int("HTTP_MAX_RETRIES", int(configured.get("max_retries", 4))),
+        initial_seconds=env_float(
+            "HTTP_BACKOFF_INITIAL_SECONDS",
+            float(configured.get("backoff_initial_seconds", 1.0)),
+        ),
+        max_seconds=env_float(
+            "HTTP_BACKOFF_MAX_SECONDS",
+            float(configured.get("backoff_max_seconds", 16.0)),
+        ),
     )
 
 
@@ -166,7 +173,14 @@ class RAGFlowClient:
             timeout_seconds=(
                 timeout_seconds
                 if timeout_seconds is not None
-                else env_float("HTTP_TIMEOUT_SECONDS", 60.0)
+                else env_float(
+                    "HTTP_TIMEOUT_SECONDS",
+                    float(
+                        load_yaml("configs/models.yaml")
+                        .get("http", {})
+                        .get("timeout_seconds", 60.0)
+                    ),
+                )
             ),
             retry_policy=retry_policy or _default_retry_policy(),
             client=http_client,
@@ -396,7 +410,7 @@ class RAGFlowClient:
         if not payload:
             raise ValueError("at least one document update field is required")
         body, _ = self._request_json(
-            "PUT", f"datasets/{dataset_id}/documents/{document_id}", json=payload
+            "PATCH", f"datasets/{dataset_id}/documents/{document_id}", json=payload
         )
         data = body.get("data")
         return data if isinstance(data, dict) else {}

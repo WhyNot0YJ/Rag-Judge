@@ -90,7 +90,7 @@ def test_create_upload_update_and_parse_use_only_public_api() -> None:
                 json={"code": 0, "data": [{"id": "rf-doc", "run": "UNSTART"}]},
                 request=request,
             )
-        if request.method == "PUT":
+        if request.method == "PATCH":
             payload = json.loads(request.content)
             assert payload["meta_fields"]["canonical_document_id"] == "doc-one"
             return httpx.Response(200, json={"code": 0, "data": payload}, request=request)
@@ -111,6 +111,7 @@ def test_create_upload_update_and_parse_use_only_public_api() -> None:
     )
     client.parse_documents(dataset["id"], [document["id"]])
     assert all(path.startswith("/api/v1/") for _, path in paths)
+    assert ("PATCH", "/api/v1/datasets/dataset/documents/rf-doc") in paths
 
 
 class _Clock:
@@ -248,4 +249,3 @@ def test_protected_operation_requires_environment_token(
     )
     with pytest.raises(RuntimeError, match="RAGFLOW_API_KEY"):
         _client(handler).list_datasets()
-

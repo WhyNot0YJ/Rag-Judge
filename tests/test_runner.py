@@ -7,7 +7,7 @@ import pytest
 
 from rag_benchmark.adapters.bailian import BailianUsage, ChatResponse
 from rag_benchmark.benchmark.experiments import load_experiment
-from rag_benchmark.benchmark.runner import BenchmarkRunner
+from rag_benchmark.benchmark.runner import BenchmarkRunner, dataset_provenance_from_state
 from rag_benchmark.governance import require_full_benchmark_approval
 from rag_benchmark.io import latest_jsonl_by_key
 from rag_benchmark.models import BenchmarkSample
@@ -47,6 +47,12 @@ class FakeBailian:
             finish_reason="stop",
             latency_ms=10.0,
         )
+
+
+class InterruptingBailian(FakeBailian):
+    def chat(self, messages: list[dict[str, str]], **kwargs: Any) -> ChatResponse:
+        del messages, kwargs
+        raise KeyboardInterrupt
 
 
 def _sample(index: int) -> BenchmarkSample:
@@ -114,6 +120,70 @@ def test_runner_records_failure_without_fake_answer_then_retries_on_resume(tmp_p
     latest = latest_jsonl_by_key(tmp_path / "run.jsonl")["query-0"]
     assert latest["status"] == "ok"
     assert latest["response"] == "answer"
+
+
+def test_runner_refuses_to_resume_rows_created_with_different_configuration(
+    tmp_path: Path,
+) -> None:
+    runner = _runner(tmp_path, FakeBailian())
+    runner.run(limit=1)
+    runner.models_config["bailian"]["generator"]["model"] = "different-model"
+
+    with pytest.raises(RuntimeError, match="Cannot resume benchmark with a different"):
+        runner.run(limit=1, resume=True)
+
+
+def test_runner_refuses_resume_when_existing_rows_have_no_manifest(tmp_path: Path) -> None:
+    runner = _runner(tmp_path, FakeBailian())
+    runner.run(limit=1)
+    (tmp_path / "run.manifest.json").unlink()
+
+    with pytest.raises(RuntimeError, match="run manifest is missing"):
+        runner.run(limit=1, resume=True)
+
+
+def test_runner_persists_contract_before_first_external_request(tmp_path: Path) -> None:
+    runner = _runner(tmp_path, cast(Any, InterruptingBailian()))
+
+    with pytest.raises(KeyboardInterrupt):
+        runner.run(limit=1)
+
+    manifest = __import__("json").loads(
+        (tmp_path / "run.manifest.json").read_text(encoding="utf-8")
+    )
+    assert manifest["status"] == "running"
+    assert manifest["run_fingerprint_sha256"]
+    assert manifest["contract"]["selection"]["sample_ids"] == ["query-0"]
+
+
+def test_dataset_provenance_requires_the_complete_parsed_corpus(tmp_path: Path) -> None:
+    state = {
+        "dataset_id": "dataset",
+        "documents": {
+            f"doc-{index}": {
+                "ragflow_document_id": f"rf-{index}",
+                "content_sha256": f"sha-{index}",
+                "status": "DONE",
+                "chunk_count": 1,
+                "token_count": 2,
+            }
+            for index in range(609)
+        },
+        "corpus_revision": "revision",
+        "parser_config": {"chunk_token_num": 256},
+    }
+    path = tmp_path / "state.json"
+    path.write_text(__import__("json").dumps(state), encoding="utf-8")
+
+    provenance = dataset_provenance_from_state(path)
+    assert provenance["document_count"] == 609
+    assert provenance["done_document_count"] == 609
+    assert len(provenance["documents_sha256"]) == 64
+
+    state["documents"]["doc-0"]["status"] = "FAIL"
+    path.write_text(__import__("json").dumps(state), encoding="utf-8")
+    with pytest.raises(RuntimeError, match="expected 609 DONE"):
+        dataset_provenance_from_state(path)
 
 
 def test_full_benchmark_requires_all_three_approval_signals(

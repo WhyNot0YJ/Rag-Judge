@@ -322,12 +322,23 @@ class CorpusImporter:
             parser_config={"chunk_token_num": 256, "delimiter": "\n"},
         )
         dataset_id = str(dataset["id"])
+        dataset_lock = load_yaml("upstreams.lock.yaml")["dataset"]
         state.update(
             {
                 "schema_version": 1,
                 "dataset_name": self.dataset_name,
                 "dataset_id": dataset_id,
                 "embedding_model": self.embedding_model,
+                "parser_config": {
+                    "chunk_method": "naive",
+                    "chunk_token_num": 256,
+                    "delimiter": "\n",
+                },
+                "corpus_revision": dataset_lock["revision"],
+                "corpus_files": {
+                    filename: {"size": spec["size"], "sha256": spec["sha256"]}
+                    for filename, spec in dataset_lock["files"].items()
+                },
             }
         )
         self._save_state(state)

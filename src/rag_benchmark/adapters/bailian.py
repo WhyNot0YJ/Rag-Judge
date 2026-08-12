@@ -15,6 +15,7 @@ from rag_benchmark.retry import RetryPolicy
 from rag_benchmark.settings import (
     env_float,
     env_int,
+    load_yaml,
     require_secret,
     resolve_bailian_endpoints,
 )
@@ -75,10 +76,17 @@ class RerankResponse:
 
 
 def _default_retry_policy() -> RetryPolicy:
+    configured = load_yaml("configs/models.yaml").get("http", {})
     return RetryPolicy(
-        max_retries=env_int("HTTP_MAX_RETRIES", 4),
-        initial_seconds=env_float("HTTP_BACKOFF_INITIAL_SECONDS", 1.0),
-        max_seconds=env_float("HTTP_BACKOFF_MAX_SECONDS", 16.0),
+        max_retries=env_int("HTTP_MAX_RETRIES", int(configured.get("max_retries", 4))),
+        initial_seconds=env_float(
+            "HTTP_BACKOFF_INITIAL_SECONDS",
+            float(configured.get("backoff_initial_seconds", 1.0)),
+        ),
+        max_seconds=env_float(
+            "HTTP_BACKOFF_MAX_SECONDS",
+            float(configured.get("backoff_max_seconds", 16.0)),
+        ),
     )
 
 
@@ -153,10 +161,14 @@ class BailianClient:
             chat_base_url = chat_base_url or endpoints.chat_base_url
             rerank_base_url = rerank_base_url or endpoints.rerank_base_url
 
+        configured_http = load_yaml("configs/models.yaml").get("http", {})
         timeout = (
             timeout_seconds
             if timeout_seconds is not None
-            else env_float("HTTP_TIMEOUT_SECONDS", 60.0)
+            else env_float(
+                "HTTP_TIMEOUT_SECONDS",
+                float(configured_http.get("timeout_seconds", 60.0)),
+            )
         )
         policy = retry_policy or _default_retry_policy()
         headers = {

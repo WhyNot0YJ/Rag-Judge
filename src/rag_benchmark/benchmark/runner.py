@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import os
 import re
+import subprocess
 import time
 from collections.abc import Iterable
 from dataclasses import asdict, dataclass, replace
@@ -20,7 +23,12 @@ from rag_benchmark.benchmark.experiments import (
     load_benchmark_config,
     load_experiment,
 )
-from rag_benchmark.io import append_jsonl, atomic_write_json, latest_jsonl_by_key
+from rag_benchmark.io import (
+    append_jsonl,
+    atomic_write_json,
+    latest_jsonl_by_key,
+    read_json,
+)
 from rag_benchmark.models import (
     BenchmarkResult,
     BenchmarkSample,
@@ -47,6 +55,75 @@ def _safe_error(exc: Exception) -> dict[str, str]:
             message = message.replace(secret, "[REDACTED]")
     message = _SECRET_TOKEN.sub("[REDACTED]", message)
     return {"type": type(exc).__name__, "message": message[:2000]}
+
+
+def _canonical_sha256(value: Any) -> str:
+    encoded = json.dumps(
+        value,
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def _integration_commit() -> str | None:
+    """Return the integration commit used by this runner without reading upstream code."""
+
+    try:
+        completed = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            cwd=PROJECT_ROOT,
+            text=True,
+            capture_output=True,
+            timeout=5,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    value = completed.stdout.strip()
+    return value if completed.returncode == 0 and value else None
+
+
+def _integration_dirty() -> bool | None:
+    try:
+        completed = subprocess.run(
+            ["git", "status", "--porcelain"],
+            cwd=PROJECT_ROOT,
+            text=True,
+            capture_output=True,
+            timeout=5,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return bool(completed.stdout) if completed.returncode == 0 else None
+
+
+def _integration_tree_sha256() -> str:
+    """Fingerprint executable integration code, including uncommitted edits."""
+
+    digest = hashlib.sha256()
+    roots = [PROJECT_ROOT / "src", PROJECT_ROOT / "configs"]
+    files = [
+        path
+        for root in roots
+        for path in root.rglob("*")
+        if path.is_file() and path.suffix.lower() in {".py", ".yaml", ".yml"}
+    ]
+    files.extend(
+        path
+        for path in (PROJECT_ROOT / "pyproject.toml", PROJECT_ROOT / "upstreams.lock.yaml")
+        if path.is_file()
+    )
+    for path in sorted(files):
+        relative = path.relative_to(PROJECT_ROOT).as_posix().encode("utf-8")
+        digest.update(len(relative).to_bytes(4, "big"))
+        digest.update(relative)
+        content = path.read_bytes()
+        digest.update(len(content).to_bytes(8, "big"))
+        digest.update(content)
+    return digest.hexdigest()
 
 
 def _selected_contexts(
@@ -97,6 +174,7 @@ class BenchmarkRunner:
         dataset_id: str | None = None,
         benchmark_config: dict[str, Any] | None = None,
         models_config: dict[str, Any] | None = None,
+        dataset_provenance: dict[str, Any] | None = None,
     ) -> None:
         self.dataset = dataset
         self.bailian = bailian
@@ -106,6 +184,7 @@ class BenchmarkRunner:
         self.dataset_id = dataset_id
         self.benchmark_config = benchmark_config or load_benchmark_config()
         self.models_config = models_config or load_yaml("configs/models.yaml")
+        self.dataset_provenance = dataset_provenance or {}
         self._validate_runtime()
 
     def _validate_runtime(self) -> None:
@@ -301,6 +380,88 @@ class BenchmarkRunner:
                 metadata=metadata,
             )
 
+    def _run_contract(
+        self,
+        samples: list[BenchmarkSample],
+        *,
+        selected_seed: int,
+        limit: int | None,
+        start_index: int,
+    ) -> dict[str, Any]:
+        sample_content = [
+            {
+                "id": sample.id,
+                "source_index": sample.source_index,
+                "query": sample.query,
+                "ground_truth_answer": sample.ground_truth_answer,
+                "question_type": sample.metadata.get("question_type"),
+                "gold_evidence": [evidence_to_dict(item) for item in sample.gold_evidence],
+            }
+            for sample in samples
+        ]
+        bailian_config = self.models_config.get("bailian", {})
+        return {
+            "schema_version": 1,
+            "selection": {
+                "seed": selected_seed,
+                "limit": limit,
+                "start_index": start_index,
+                "sample_ids": [sample.id for sample in samples],
+                "sample_content_sha256": _canonical_sha256(sample_content),
+            },
+            "experiment": asdict(self.experiment),
+            "benchmark": {
+                "generator": self.benchmark_config.get("generator"),
+                "context": self.benchmark_config.get("context"),
+            },
+            "models": {
+                "generator": bailian_config.get("generator"),
+                "embedding_model": self.embedding_model,
+                "reranker": (
+                    bailian_config.get("reranker") if self.rerank_model is not None else None
+                ),
+            },
+            "runtime": {
+                "dataset_id": self.dataset_id,
+                "dataset_provenance": self.dataset_provenance,
+                "bailian_region": bailian_config.get("region"),
+                "integration_commit": _integration_commit(),
+                "integration_dirty": _integration_dirty(),
+                "integration_tree_sha256": _integration_tree_sha256(),
+            },
+        }
+
+    def _prepare_manifest(self, contract: dict[str, Any], *, resume: bool) -> dict[str, Any]:
+        manifest_path = self.output_path.with_suffix(".manifest.json")
+        fingerprint = _canonical_sha256(contract)
+        if resume and (self.output_path.exists() or manifest_path.exists()):
+            if not manifest_path.is_file():
+                raise RuntimeError(
+                    f"Cannot safely resume {self.output_path}: run manifest is missing"
+                )
+            existing = read_json(manifest_path)
+            if not isinstance(existing, dict):
+                raise RuntimeError(f"Cannot safely resume {self.output_path}: invalid manifest")
+            previous = existing.get("run_fingerprint_sha256")
+            if previous != fingerprint:
+                raise RuntimeError(
+                    "Cannot resume benchmark with a different question set, experiment, "
+                    "model, prompt, context, dataset, region, or integration commit; "
+                    "choose a new output path"
+                )
+        manifest = {
+            "schema_version": 2,
+            "artifact_type": "benchmark_run_manifest",
+            "run_fingerprint_sha256": fingerprint,
+            "status": "running",
+            "contract": contract,
+            "summary": None,
+        }
+        # Persist the scientific contract before the first external request so
+        # a crash can never leave resumable rows without their provenance.
+        atomic_write_json(manifest_path, manifest)
+        return manifest
+
     def run(
         self,
         *,
@@ -321,6 +482,13 @@ class BenchmarkRunner:
             seed=selected_seed,
             start_index=start_index,
         )
+        contract = self._run_contract(
+            samples,
+            selected_seed=selected_seed,
+            limit=limit,
+            start_index=start_index,
+        )
+        manifest = self._prepare_manifest(contract, resume=resume)
         existing = latest_jsonl_by_key(self.output_path) if resume else {}
         started_at = _utc_now()
         attempted = successful = failed = resumed = 0
@@ -349,21 +517,8 @@ class BenchmarkRunner:
             started_at=started_at,
             completed_at=_utc_now(),
         )
-        manifest = {
-            "schema_version": 1,
-            "artifact_type": "benchmark_run_manifest",
-            "summary": asdict(summary),
-            "selection": {
-                "seed": selected_seed,
-                "limit": limit,
-                "start_index": start_index,
-                "sample_ids": [sample.id for sample in samples],
-            },
-            "experiment": asdict(self.experiment),
-            "generator": self.models_config["bailian"]["generator"],
-            "embedding_model": self.embedding_model,
-            "rerank_model": self.rerank_model,
-        }
+        manifest["status"] = "completed" if failed == 0 else "completed_with_failures"
+        manifest["summary"] = asdict(summary)
         atomic_write_json(self.output_path.with_suffix(".manifest.json"), manifest)
         return summary
 
@@ -375,18 +530,54 @@ def default_dataset_paths() -> tuple[Path, Path]:
     return directory / "MultiHopRAG.json", directory / "corpus.json"
 
 
-def dataset_id_from_state(path: str | Path = PROJECT_ROOT / "data/state/import_state.json") -> str:
+def dataset_provenance_from_state(
+    path: str | Path = PROJECT_ROOT / "data/state/import_state.json",
+) -> dict[str, Any]:
     state_path = Path(path)
     if not state_path.is_file():
         raise RuntimeError(f"Import state not found at {state_path}; run make import first")
-    import json
-
-    with state_path.open("r", encoding="utf-8") as stream:
-        value = json.load(stream)
+    value = read_json(state_path)
     dataset_id = value.get("dataset_id") if isinstance(value, dict) else None
     if not dataset_id:
         raise RuntimeError(f"Import state at {state_path} has no dataset_id")
-    return str(dataset_id)
+    if not isinstance(value, dict):
+        raise RuntimeError(f"Import state at {state_path} is not an object")
+    documents = value.get("documents")
+    if not isinstance(documents, dict):
+        raise RuntimeError(f"Import state at {state_path} has no documents mapping")
+    document_contract = {
+        str(document_id): {
+            "ragflow_document_id": record.get("ragflow_document_id"),
+            "content_sha256": record.get("content_sha256"),
+            "status": record.get("status"),
+            "chunk_count": record.get("chunk_count"),
+            "token_count": record.get("token_count"),
+        }
+        for document_id, record in sorted(documents.items())
+        if isinstance(record, dict)
+    }
+    expected_documents = int(load_yaml("configs/benchmark.yaml")["dataset"]["expected_documents"])
+    done = sum(item.get("status") == "DONE" for item in document_contract.values())
+    if len(document_contract) != expected_documents or done != expected_documents:
+        raise RuntimeError(
+            f"Import state is incomplete: expected {expected_documents} DONE documents, "
+            f"found {done}/{len(document_contract)}"
+        )
+    return {
+        "dataset_id": str(dataset_id),
+        "dataset_name": value.get("dataset_name"),
+        "embedding_model": value.get("embedding_model"),
+        "corpus_revision": value.get("corpus_revision"),
+        "corpus_files": value.get("corpus_files"),
+        "parser_config": value.get("parser_config"),
+        "documents_sha256": _canonical_sha256(document_contract),
+        "document_count": len(document_contract),
+        "done_document_count": done,
+    }
+
+
+def dataset_id_from_state(path: str | Path = PROJECT_ROOT / "data/state/import_state.json") -> str:
+    return str(dataset_provenance_from_state(path)["dataset_id"])
 
 
 def create_runner(
@@ -408,20 +599,32 @@ def create_runner(
     models = load_yaml("configs/models.yaml")
     ragflow: RAGFlowClient | None = None
     dataset_id: str | None = None
+    dataset_provenance: dict[str, Any] = {}
     if experiment.retrieval.enabled:
         if not os.getenv("RAGFLOW_API_KEY", "").strip():
             raise RuntimeError("RAGFLOW_API_KEY is required for retrieval experiments")
+        dataset_provenance = dataset_provenance_from_state(state_path)
+        dataset_id = str(dataset_provenance["dataset_id"])
         ragflow = RAGFlowClient(base_url=str(models["ragflow"]["base_url"]))
-        dataset_id = dataset_id_from_state(state_path)
-    return BenchmarkRunner(
-        dataset=dataset,
-        bailian=BailianClient(),
-        ragflow=ragflow,
-        dataset_id=dataset_id,
-        experiment=experiment,
-        output_path=output_path,
-        models_config=models,
-    )
+    bailian: BailianClient | None = None
+    try:
+        bailian = BailianClient()
+        return BenchmarkRunner(
+            dataset=dataset,
+            bailian=bailian,
+            ragflow=ragflow,
+            dataset_id=dataset_id,
+            experiment=experiment,
+            output_path=output_path,
+            models_config=models,
+            dataset_provenance=dataset_provenance,
+        )
+    except BaseException:
+        if bailian is not None:
+            bailian.close()
+        if ragflow is not None:
+            ragflow.close()
+        raise
 
 
 __all__ = [
@@ -429,5 +632,6 @@ __all__ = [
     "RunSummary",
     "create_runner",
     "dataset_id_from_state",
+    "dataset_provenance_from_state",
     "default_dataset_paths",
 ]

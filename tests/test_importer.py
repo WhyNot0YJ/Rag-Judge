@@ -89,7 +89,7 @@ class _RAGFlowRouter:
             }
             self.documents[filename] = document
             return self._json(request, {"code": 0, "data": [document]})
-        if request.method == "PUT" and "/documents/" in path:
+        if request.method == "PATCH" and "/documents/" in path:
             self.metadata_calls += 1
             identifier = path.rsplit("/", 1)[-1]
             payload = json.loads(request.content)
@@ -150,6 +150,9 @@ def test_import_is_idempotent_and_resume_state_is_persisted(tmp_path: Path, monk
     state = json.loads(state_path.read_text(encoding="utf-8"))
     assert set(state["documents"]) == {item.id for item in documents}
     assert all(item["status"] == "DONE" for item in state["documents"].values())
+    assert state["corpus_revision"] == "71ac0d0bd1f951d2d6b70311f7d2ae404e1ffa82"
+    assert state["parser_config"]["chunk_token_num"] == 256
+    assert state["corpus_files"]["corpus.json"]["sha256"]
     assert router.metadata[f"rf-{documents[0].id}"]["canonical_document_id"] == documents[0].id
 
     second = importer.run(documents)
