@@ -44,6 +44,8 @@ def main(argv: list[str] | None = None) -> int:
         limit = 2556
     else:
         limit = args.limit if args.limit is not None else 5
+        if limit >= 2556 and args.start_index == 0:
+            require_full_benchmark_approval(cli_approved=args.require_full_approval)
     output = args.output or PROJECT_ROOT / "results" / f"{args.experiment}.jsonl"
     runner = create_runner(
         args.experiment,

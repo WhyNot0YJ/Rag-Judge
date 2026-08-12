@@ -380,11 +380,18 @@ def create_runner(
 ) -> BenchmarkRunner:
     default_qa, default_corpus = default_dataset_paths()
     experiment = load_experiment(experiment_name)
+    if (
+        experiment.retrieval.rerank_mode == "ragflow_native"
+        and not experiment.retrieval.rerank_id
+    ):
+        raise RuntimeError("RAGFLOW_RERANK_ID is required for the native reranker experiment")
     dataset = MultiHopAdapter(qa_path or default_qa, corpus_path or default_corpus)
     models = load_yaml("configs/models.yaml")
     ragflow: RAGFlowClient | None = None
     dataset_id: str | None = None
     if experiment.retrieval.enabled:
+        if not os.getenv("RAGFLOW_API_KEY", "").strip():
+            raise RuntimeError("RAGFLOW_API_KEY is required for retrieval experiments")
         ragflow = RAGFlowClient(base_url=str(models["ragflow"]["base_url"]))
         dataset_id = dataset_id_from_state(state_path)
     return BenchmarkRunner(

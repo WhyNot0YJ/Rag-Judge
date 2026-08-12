@@ -53,20 +53,26 @@ def main(argv: list[str] | None = None) -> int:
     result_paths: dict[str, Path] = {}
     runs: list[dict[str, Any]] = []
     failures = 0
-    for experiment in experiments:
-        output = stage_dir / f"{experiment}.jsonl"
-        runner = create_runner(experiment, output_path=output)
-        try:
+    prepared: list[tuple[str, Path, Any]] = []
+    try:
+        # Construct every runner before the first paid request. This catches a
+        # missing imported dataset or native reranker ID without burning the
+        # earlier closed/vector/hybrid experiment calls first.
+        for experiment in experiments:
+            output = stage_dir / f"{experiment}.jsonl"
+            prepared.append((experiment, output, create_runner(experiment, output_path=output)))
+        for experiment, output, runner in prepared:
             summary = runner.run(limit=limit, resume=args.resume)
-        finally:
+            runs.append(asdict(summary))
+            result_paths[experiment] = output
+            failures += summary.failed_samples
+            if summary.failed_samples:
+                break
+    finally:
+        for _, _, runner in prepared:
             runner.bailian.close()
             if runner.ragflow is not None:
                 runner.ragflow.close()
-        runs.append(asdict(summary))
-        result_paths[experiment] = output
-        failures += summary.failed_samples
-        if summary.failed_samples:
-            break
 
     evaluations: dict[str, Any] = {}
     ragchecker_paths: dict[str, Path] = {}
