@@ -6,6 +6,7 @@
 __pycache__/
 *.py[cod]
 *.egg-info/
+dist/
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/
@@ -22,8 +23,10 @@ data/state/
 results/*
 !results/.gitkeep
 reports/generated/*
-reports/figures/*
-!reports/figures/.gitkeep
+reports/smoke/
+reports/validation/
+reports/small/
+reports/full/
 reports/bootstrap.json
 reports/environment.json
 reports/upstream_integrity.json

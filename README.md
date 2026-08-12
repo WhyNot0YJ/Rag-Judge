@@ -96,7 +96,7 @@ requirement.
 
 - Git 2.40 or newer.
 - Python 3.10–3.12 for the runner; Python 3.12 is recommended locally.
-- Docker Engine/Desktop and Docker Compose v2 with enough disk and memory for
+- Docker Engine/Desktop and Docker Compose 2.24.4 or newer with enough disk and memory for
   the official RAGFlow stack.
 - An Alibaba Cloud Model Studio workspace in either China (Beijing,
   `cn-beijing`) or Singapore (`ap-southeast-1`). All four selected models must be
@@ -116,7 +116,9 @@ git clone <integration-repository-url>
 cd ragflow-multihop-benchmark
 python -m venv .venv
 source .venv/bin/activate
-python -m pip install -e '.[dev]'
+python -m pip install uv==0.8.22
+python -m uv sync --extra dev --frozen
+python -m rag_benchmark.setup_eval
 bash scripts/bootstrap.sh
 cp .env.example .env
 ```
@@ -149,7 +151,9 @@ git clone <integration-repository-url>
 Set-Location ragflow-multihop-benchmark
 py -3.12 -m venv .venv
 .\.venv\Scripts\Activate.ps1
-python -m pip install -e ".[dev]"
+python -m pip install uv==0.8.22
+python -m uv sync --extra dev --frozen
+python -m rag_benchmark.setup_eval
 .\scripts\bootstrap.ps1
 Copy-Item .env.example .env
 ```
@@ -231,11 +235,13 @@ This step intentionally uses supported RAGFlow configuration, not an internal
 database or a patched backend.
 
 1. Start the pinned official Compose stack with `make start` or the platform
-   wrapper. The integration-only
+   wrapper. Startup fails closed on the pinned upstream, Compose version, and
+   rendered port-safety checks. The integration-only
    [`configs/ragflow.compose.override.yaml`](configs/ragflow.compose.override.yaml)
-   leaves MySQL and Redis on the private Compose network, avoids publishing host
-   port 443, and exposes the UI at `http://localhost` and API at
-   `http://localhost:9380`. It does not alter upstream files.
+   uses the isolated project name `ragflow-multihop-benchmark`, leaves all data
+   services (including Elasticsearch, MinIO, MySQL, and Redis) on the private
+   Compose network, and publishes only the UI at `http://127.0.0.1` and public API
+   at `http://127.0.0.1:9380`. It does not alter upstream files.
 2. Open the RAGFlow UI, create or sign in to the local account, and open **Model
    providers**. UI wording can vary slightly within the locked release.
 3. Configure an **OpenAI-API-Compatible** provider with the workspace's
@@ -255,6 +261,19 @@ database or a patched backend.
    dataset through `/api/v1`, uploads only missing documents, synchronizes stable
    metadata, submits parsing, polls with a finite timeout, and persists state
    after each operation.
+
+The default dataset is versioned as `multihop-rag-benchmark-v2`. Each uploaded
+text contains searchable title/source/date/category/author/URL headers followed
+by the unmodified corpus body, matching MultiHop-RAG's metadata-aware retrieval
+representation. Reconciliation checks the exact 609 remote filenames, byte
+sizes, parser settings, and provenance metadata; an unexpected or auto-renamed
+document fails closed instead of contaminating retrieval.
+
+`make check` is a strict, non-network preflight and exits non-zero unless Python
+is 3.10--3.12, Git is at least 2.40, Docker is available, Compose is at least
+2.24.4 with a running daemon, all upstream SHAs are clean and locked, both
+dataset files match their size/SHA-256 locks, rendered Compose is valid and
+safely bound, and live Bailian/RAGFlow/reranker/RAGChecker settings are complete.
 
 RAGFlow's model identifier must match its UI/API value; a Bailian model name by
 itself is not always a valid RAGFlow provider-qualified identifier. Changing an
@@ -286,9 +305,9 @@ unchanged import reuses the dataset and documents instead of creating duplicates
 | ID | Report label | Context source | Locked retrieval settings |
 |---|---|---|---|
 | `e0_closed` | Closed-book | none | retrieval disabled |
-| `e1_vector` | Vector-oriented baseline | RAGFlow | weight 1.0, threshold 0.2, top 8 |
-| `e2_hybrid` | RAGFlow native hybrid | RAGFlow | weight 0.3, threshold 0.2, top 8 |
-| `e3_reranker` | Native hybrid + qwen3-rerank | RAGFlow then reranker | 64 candidates, reranked context top 8 |
+| `e1_vector` | Vector-oriented baseline | RAGFlow | weight 1.0, threshold 0.2, retrieval top 10 |
+| `e2_hybrid` | RAGFlow native hybrid | RAGFlow | weight 0.3, threshold 0.2, retrieval top 10 |
+| `e3_reranker` | Native hybrid + qwen3-rerank | RAGFlow then reranker | 64 candidates, reranked top 10 |
 | `oracle` | Oracle gold evidence | MultiHop-RAG gold evidence | retrieval bypassed |
 
 E1 is deliberately called **Vector-oriented**, not “dense-only.” In RAGFlow
@@ -304,6 +323,13 @@ maximum output tokens, question subset, numbered plain-text context format,
 measures the generator-plus-prompt ceiling under supplied gold evidence; it is
 not a retriever result.
 
+Real-RAG artifacts preserve the full ordered Top-10 as
+`retrieval_candidates` for MultiHop's @10 metrics. The controlled context
+formatter separately selects/clips at most eight entries into
+`retrieved_context`; that exact subset is sent to the Generator and RAGChecker.
+This prevents retrieval quality from being measured on a generation-truncated
+list while keeping the generation context budget fixed.
+
 Configuration is explicit in [`configs/`](configs/). If a parameter changes,
 write results to a new run rather than overwriting the baseline.
 
@@ -318,23 +344,33 @@ Paid requests never begin with a full run:
 | Small | 100 | meaningful five-experiment benchmark | `make benchmark-small` |
 | Full | 2,556 | complete benchmark, only after explicit budget approval | `make full` |
 
+Stages are an enforced chain, not interchangeable limits. Each successful stage
+writes a SHA-256 completion manifest only after Benchmark, RAGChecker, stability,
+and strict reporting finish. The next stage verifies that manifest, every source
+artifact, and the shared model/prompt/dataset/source-tree contract before making
+an external request. Run Smoke, then Validation, then Small; `make full` accepts
+only a matching completed Small stage.
+
 `scripts/run_all.sh` and `scripts/run_all.ps1` default to the smoke stage when no
 arguments are supplied. Full execution has a three-part gate: the CLI must pass
 `--require-full-approval`, `FULL_BENCHMARK_APPROVED` must equal `true`, and
-`FULL_BENCHMARK_BUDGET_CNY` must be a positive numeric ceiling. `make full`
+`FULL_BENCHMARK_BUDGET_CNY` must be the positive amount explicitly approved by
+the operator. `make full`
 supplies the CLI flag but fails closed until the two non-secret environment
 values are explicit:
 
 ```bash
 export FULL_BENCHMARK_APPROVED=true
-export FULL_BENCHMARK_BUDGET_CNY=500
+export FULL_BENCHMARK_BUDGET_CNY='<approved-cny-amount>'
 make full
 ```
 
-PowerShell uses `$env:FULL_BENCHMARK_APPROVED = "true"` and
-`$env:FULL_BENCHMARK_BUDGET_CNY = "500"`. Choose the ceiling from an operator's
-actual written approval; the example is syntax, not a recommendation or cost
-estimate. Never bypass this guard in automation.
+PowerShell uses `$env:FULL_BENCHMARK_APPROVED = "true"` and sets
+`$env:FULL_BENCHMARK_BUDGET_CNY` to the approved amount. This value is a
+fail-closed authorization record, not a real-time billing meter: RAGFlow does not
+expose complete embedding/reranker usage, so the pipeline never claims it can
+enforce a precise live cost cutoff. Review the 100-query telemetry and current
+official prices before granting approval. Never bypass this guard in automation.
 
 Run one experiment directly, with durable per-query persistence:
 
@@ -351,17 +387,18 @@ HTTP 429, and retryable 5xx responses use bounded exponential backoff.
 
 ## RAGChecker evaluation environment
 
-Keep RAGChecker's older dependency set out of the runner environment:
+Keep RAGChecker's older dependency set out of the runner environment. The setup
+command creates `.venv-eval` from the hash-bearing `uv.lock`, verifies the
+published versions, and installs the pinned spaCy model:
 
 ```bash
-python -m venv .venv-eval
-.venv-eval/bin/python -m pip install -e '.[eval]'
-.venv-eval/bin/python -m spacy download en_core_web_sm
+python -m rag_benchmark.setup_eval
 export RAGCHECKER_PYTHON="$PWD/.venv-eval/bin/python"
 ```
 
-On PowerShell use `.venv-eval\Scripts\python.exe` and set
-`$env:RAGCHECKER_PYTHON` to its resolved path. RAGChecker itself is used as the
+On PowerShell the managed interpreter is `.venv-eval\Scripts\python.exe`.
+The runner auto-detects this managed path; set `RAGCHECKER_PYTHON` only for a
+different isolated environment. RAGChecker itself is used as the
 published `ragchecker==0.1.9` package; the pinned source checkout is read-only.
 The adapter exchanges JSON shards with the isolated worker and supplies a finite
 retrying Bailian `custom_llm_api_func`. Both claim extraction and checking use
@@ -373,6 +410,10 @@ Run evaluation and reporting separately when needed:
 bash scripts/evaluate.sh
 bash scripts/report.sh
 ```
+
+With no arguments these wrappers select the completed `small` stage, avoiding
+accidental cross-stage aggregation. GNU Make uses the same default; override it
+explicitly, for example `make evaluate STAGE=validation`.
 
 The evaluator checkpoints shards for resume. A deterministic small subset is
 judged repeatedly to produce a stability report; the report records provider,
@@ -438,7 +479,8 @@ Resume existing artifacts rather than restarting after a transient failure.
 
 ## Reports, visualizations, and diagnosis
 
-`make report` derives, rather than hand-edits:
+The strict Small and Full stage runners derive, rather than hand-edit, the
+canonical publication bundle:
 
 - `reports/final_report.md`;
 - `reports/summary.csv`;
@@ -447,6 +489,10 @@ Resume existing artifacts rather than restarting after a transient failure.
   `reports/figures/`;
 - a cost figure only when cost inputs are complete;
 - judge-stability and dataset-validation reports.
+
+`make report` is a diagnostic regeneration target for one stage and defaults to
+`reports/small/`; it does not label an incomplete input as canonical. Use
+`STAGE=validation` (or explicit CLI paths) to inspect another single stage.
 
 The final report records OS/CPU/RAM/Docker/Python, all four commits, model and
 region configuration, actual query/document/evidence counts, experiment sample
@@ -529,7 +575,16 @@ budget-gated; it must never be implied by a smaller run.
 **Docker command works but RAGFlow does not start.** Confirm Docker Desktop/Engine
 is running with `docker info`, inspect `docker compose ps` and logs in the pinned
 `../external/ragflow/docker` checkout, and ensure ports 80 and 9380 are free. The
-integration override intentionally does not publish MySQL, Redis, or HTTPS 443.
+integration override publishes only those two RAGFlow endpoints on
+`127.0.0.1`; infrastructure services and HTTPS 443 are not host-published.
+
+**Safe Compose project migration.** Older checkouts used Compose's implicit
+project name `docker`. `make start` now refuses to start a second isolated stack
+while legacy-project containers exist, so it cannot silently create empty new
+volumes beside existing data. Inspect the legacy stack and its `docker_*` named
+volumes, stop it with the exact legacy Compose files (never `down -v`), and copy or
+rename persistent volumes deliberately before retrying. This repository never
+deletes, moves, or rewrites legacy volumes automatically.
 
 **The UI opens but public API calls return 401/403.** A UI login session is not a
 public API token. Create a RAGFlow API token and export `RAGFLOW_API_KEY` into the

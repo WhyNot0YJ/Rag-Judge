@@ -1,4 +1,5 @@
 PYTHON ?= python
+STAGE ?= small
 
 .PHONY: help install install-eval bootstrap check start stop import smoke benchmark-small evaluate report compare test test-integration test-e2e full integrity secrets
 
@@ -16,11 +17,11 @@ help:
 	@echo "make full             Run all 2,556 queries only with explicit cost approval"
 
 install:
-	$(PYTHON) -m pip install -e ".[dev]"
+	$(PYTHON) -m pip install uv==0.8.22
+	$(PYTHON) -m uv sync --extra dev --frozen
 
 install-eval:
-	$(PYTHON) -m pip install -e ".[eval]"
-	$(PYTHON) -m spacy download en_core_web_sm
+	$(PYTHON) -m rag_benchmark.setup_eval
 
 bootstrap:
 	$(PYTHON) -m rag_benchmark.bootstrap
@@ -44,10 +45,10 @@ benchmark-small:
 	$(PYTHON) -m rag_benchmark.run_all --stage small
 
 evaluate:
-	$(PYTHON) -m rag_benchmark.evaluation.cli
+	$(PYTHON) -m rag_benchmark.evaluation.cli --results-dir "results/$(STAGE)" --output-dir "results/$(STAGE)/ragchecker"
 
 report:
-	$(PYTHON) -m rag_benchmark.reporting.report
+	$(PYTHON) -m rag_benchmark.reporting.report --results-dir "results/$(STAGE)" --ragchecker-dir "results/$(STAGE)/ragchecker" --output-dir "reports/$(STAGE)"
 
 compare:
 	$(PYTHON) -m rag_benchmark.evaluation.regression --baseline "$(BASE)" --candidate "$(CANDIDATE)"
@@ -56,10 +57,10 @@ test:
 	$(PYTHON) -m pytest -m "not integration and not e2e"
 
 test-integration:
-	$(PYTHON) -m pytest -m integration
+	$(PYTHON) -m pytest -m integration --require-live
 
 test-e2e:
-	$(PYTHON) -m pytest -m e2e
+	$(PYTHON) -m pytest -m e2e --require-live
 
 integrity:
 	$(PYTHON) -m rag_benchmark.ops integrity
@@ -68,4 +69,4 @@ secrets:
 	$(PYTHON) -m rag_benchmark.ops secrets
 
 full:
-	$(PYTHON) -m rag_benchmark.run_all --stage full --require-full-approval
+	$(PYTHON) -m rag_benchmark.pipeline --require-full-approval
