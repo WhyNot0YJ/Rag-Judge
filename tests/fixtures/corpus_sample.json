@@ -1,0 +1,38 @@
+[
+  {
+    "title": "Alpha Mission Launch",
+    "author": "A. Reporter",
+    "source": "Example News",
+    "published_at": "2020-01-02T10:00:00+00:00",
+    "category": "technology",
+    "url": "https://news.example/alpha",
+    "body": "The Alpha mission launched in 2020. It was the agency's first test flight."
+  },
+  {
+    "title": "Beta Laboratory Profile",
+    "author": null,
+    "source": "Science Daily",
+    "published_at": "2020-02-03T11:00:00+00:00",
+    "category": "science",
+    "url": "https://science.example/beta",
+    "body": "Dr. Lin led the Beta lab. The lab developed navigation instruments."
+  },
+  {
+    "title": "Gamma Reaches Orbit",
+    "author": "G. Writer",
+    "source": "Orbit Journal",
+    "published_at": "2021-04-05T12:00:00+00:00",
+    "category": "science",
+    "url": "https://orbit.example/gamma",
+    "body": "Gamma reached orbit in 2021. Its instruments were supplied by the Beta lab."
+  },
+  {
+    "title": "Delta Project Budget",
+    "author": "",
+    "source": "Finance Wire",
+    "published_at": "2022-06-07T13:00:00+00:00",
+    "category": "business",
+    "url": "https://finance.example/delta",
+    "body": "Delta cost $5 million. The project was completed under budget."
+  }
+]
