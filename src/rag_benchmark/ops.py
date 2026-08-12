@@ -377,6 +377,19 @@ def environment_check() -> dict[str, Any]:
     load_local_env()
     memory = psutil.virtual_memory()
     disk = psutil.disk_usage(PROJECT_ROOT.anchor)
+    logical_cpu_count = psutil.cpu_count(logical=True) or 0
+    architecture_supported = platform.machine().lower() in {"amd64", "x86_64"}
+    cpu_supported = logical_cpu_count >= 4
+    ram_supported = memory.total >= 16 * 1024**3
+    disk_supported = disk.free >= 50 * 1024**3
+    vm_max_map_count_supported = True
+    vm_max_map_count: int | None = None
+    if platform.system() == "Linux":
+        try:
+            vm_max_map_count = int(Path("/proc/sys/vm/max_map_count").read_text().strip())
+            vm_max_map_count_supported = vm_max_map_count >= 262144
+        except (OSError, ValueError):
+            vm_max_map_count_supported = False
     python_version = sys.version_info[:2]
     python_supported = SUPPORTED_PYTHON_MIN <= python_version <= SUPPORTED_PYTHON_MAX
     git = _version(["git", "--version"])
@@ -396,6 +409,26 @@ def environment_check() -> dict[str, Any]:
     compose_configuration = compose_configuration_check()
     live_configuration = live_configuration_check()
     checks = {
+        "architecture_supported": {
+            "ok": architecture_supported,
+            "detail": "the pinned RAGFlow deployment requires x86_64/AMD64",
+        },
+        "cpu_capacity": {
+            "ok": cpu_supported,
+            "detail": "RAGFlow requires at least 4 logical CPUs",
+        },
+        "ram_capacity": {
+            "ok": ram_supported,
+            "detail": "RAGFlow requires at least 16 GiB total RAM",
+        },
+        "disk_capacity": {
+            "ok": disk_supported,
+            "detail": "at least 50 GiB free disk is required before ingestion",
+        },
+        "vm_max_map_count": {
+            "ok": vm_max_map_count_supported,
+            "detail": "Linux requires vm.max_map_count >= 262144",
+        },
         "python_supported": {
             "ok": python_supported,
             "detail": "Python 3.10 through 3.12 is required",
@@ -450,11 +483,12 @@ def environment_check() -> dict[str, Any]:
         "release": platform.release(),
         "machine": platform.machine(),
         "cpu": platform.processor(),
-        "logical_cpu_count": psutil.cpu_count(logical=True),
+        "logical_cpu_count": logical_cpu_count,
         "ram_gib": round(memory.total / 1024**3, 2),
         "available_ram_gib": round(memory.available / 1024**3, 2),
         "disk_total_gib": round(disk.total / 1024**3, 2),
         "disk_free_gib": round(disk.free / 1024**3, 2),
+        "vm_max_map_count": vm_max_map_count,
         "python": sys.version.split()[0],
         "git": git,
         "docker": docker,

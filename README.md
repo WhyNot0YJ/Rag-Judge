@@ -271,7 +271,9 @@ document fails closed instead of contaminating retrieval.
 
 `make check` is a strict, non-network preflight and exits non-zero unless Python
 is 3.10--3.12, Git is at least 2.40, Docker is available, Compose is at least
-2.24.4 with a running daemon, all upstream SHAs are clean and locked, both
+2.24.4 with a running daemon, the x86_64 machine has at least 4 logical CPUs,
+16 GiB RAM and 50 GiB free disk (plus Linux `vm.max_map_count >= 262144`), all
+upstream SHAs are clean and locked, both
 dataset files match their size/SHA-256 locks, rendered Compose is valid and
 safely bound, and live Bailian/RAGFlow/reranker/RAGChecker settings are complete.
 
