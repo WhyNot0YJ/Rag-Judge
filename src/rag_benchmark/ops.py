@@ -604,7 +604,11 @@ def compose(action: str, external_dir: Path = DEFAULT_EXTERNAL_DIR) -> None:
 
 _SECRET_PATTERNS = (
     re.compile(r"(?i)\bsk-[A-Za-z0-9_-]{16,}\b"),
-    re.compile(r"(?i)\bragflow-[A-Za-z0-9_]{20,}\b"),
+    re.compile(
+        r"(?i)\bragflow-(?=[A-Za-z0-9_-]{20,}\b)(?=[A-Za-z0-9_-]*\d)"
+        r"[A-Za-z0-9_-]{20,}\b"
+    ),
+    re.compile(r"(?i)\bAuthorization\s*:\s*Bearer\s+[A-Za-z0-9_.-]{16,}\b"),
     re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----"),
     re.compile(
         r"(?i)(?:^|[^A-Za-z0-9_])(?:DASHSCOPE_API_KEY|RAGFLOW_API_KEY|OPENAI_API_KEY|"
@@ -633,15 +637,44 @@ def secret_scan() -> dict[str, Any]:
                     }
                 )
 
+    scanned_working_paths: set[Path] = set()
     for relative in filter(None, listing.stdout.split("\0")):
         path = PROJECT_ROOT / relative
         if not path.is_file() or path.stat().st_size > 5 * 1024 * 1024:
             continue
+        scanned_working_paths.add(path.resolve())
         try:
             lines = path.read_text(encoding="utf-8").splitlines()
         except UnicodeDecodeError:
             continue
         scan_lines(relative, lines, source="working_tree")
+
+    # Runtime results are intentionally gitignored but are still forbidden from
+    # containing credentials. Scan them line-by-line so a full JSONL benchmark
+    # cannot evade the gate merely by exceeding the tracked-file size limit.
+    for runtime_root in (PROJECT_ROOT / "results", PROJECT_ROOT / "reports"):
+        if not runtime_root.is_dir():
+            continue
+        for path in runtime_root.rglob("*"):
+            if (
+                not path.is_file()
+                or path.resolve() in scanned_working_paths
+                or path.suffix.lower() in {".png", ".jpg", ".jpeg", ".gif", ".pdf"}
+            ):
+                continue
+            try:
+                with path.open("r", encoding="utf-8", errors="replace") as stream:
+                    for line_number, line in enumerate(stream, start=1):
+                        if any(pattern.search(line) for pattern in _SECRET_PATTERNS):
+                            findings.append(
+                                {
+                                    "path": path.relative_to(PROJECT_ROOT).as_posix(),
+                                    "line": line_number,
+                                    "source": "runtime_artifact",
+                                }
+                            )
+            except OSError:
+                continue
 
     # Also inspect staged blobs. A credential must not evade the release gate
     # by being staged and then removed only from the working-tree copy.

@@ -236,6 +236,28 @@ def test_secret_scan_detects_named_runtime_credentials(
     assert result["finding_count"] == 1
 
 
+def test_secret_scan_includes_gitignored_runtime_artifacts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runtime = tmp_path / "results" / "small" / "record.jsonl"
+    runtime.parent.mkdir(parents=True)
+    runtime.write_text(
+        "RAGFLOW_API_KEY=" + "rag" + "flow-" + "abcdefghijklmnopqrstuvwxyz",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(ops, "PROJECT_ROOT", tmp_path)
+    monkeypatch.setattr(
+        ops,
+        "_command",
+        lambda *_args, **_kwargs: _completed([], stdout=""),
+    )
+
+    result = ops.secret_scan()
+
+    assert result["finding_count"] == 1
+    assert result["findings"][0]["source"] == "runtime_artifact"
+
+
 def test_live_configuration_reads_the_nested_bailian_model_roles(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
