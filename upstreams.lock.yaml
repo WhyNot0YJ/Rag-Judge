@@ -1,0 +1,31 @@
+schema_version: 1
+generated_at: "2026-08-12"
+repositories:
+  ragflow:
+    url: https://github.com/infiniflow/ragflow.git
+    directory: ragflow
+    branch: null
+    tag: v0.26.4
+    commit: cb93883f3f8c975eecb2fed81210effeb3bdb06f
+  multihop_rag:
+    url: https://github.com/yixuantt/MultiHop-RAG.git
+    directory: MultiHop-RAG
+    branch: null
+    tag: null
+    commit: cde8e844af14b3012f20158abc2854fe8458212a
+  ragchecker:
+    url: https://github.com/amazon-science/RAGChecker.git
+    directory: RAGChecker
+    branch: null
+    tag: v0.1.9
+    commit: 9017b3263b82ea5354948c4db40a65bba94d779e
+dataset:
+  repository: https://huggingface.co/datasets/yixuantt/MultiHopRAG
+  revision: 71ac0d0bd1f951d2d6b70311f7d2ae404e1ffa82
+  files:
+    MultiHopRAG.json:
+      size: 5171312
+      sha256: 03cfb4926461f868684903aadc8024447bdda5bb3f6804741424cce338515bff
+    corpus.json:
+      size: 6785567
+      sha256: 20b61b5ab84de84a927420c5d265b7ec8d859ae49980699958a787ade9e4d28f
