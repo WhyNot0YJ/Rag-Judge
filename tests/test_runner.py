@@ -76,7 +76,7 @@ def _runner(tmp_path: Path, client: FakeBailian) -> BenchmarkRunner:
                 "generator": {
                     "model": "qwen3-8b",
                     "temperature": 0.0,
-                    "max_completion_tokens": 32,
+                    "max_tokens": 32,
                     "enable_thinking": False,
                 },
                 "reranker": {"model": "qwen3-rerank"},

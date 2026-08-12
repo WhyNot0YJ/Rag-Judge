@@ -110,6 +110,16 @@ class BenchmarkRunner:
 
     def _validate_runtime(self) -> None:
         retrieval = self.experiment.retrieval
+        generator = self.models_config.get("bailian", {}).get("generator", {})
+        configured_limits = [
+            name
+            for name in ("max_tokens", "max_completion_tokens")
+            if generator.get(name) is not None
+        ]
+        if len(configured_limits) != 1:
+            raise ValueError(
+                "Generator config must set exactly one of max_tokens or max_completion_tokens"
+            )
         if retrieval.enabled and (self.ragflow is None or not self.dataset_id):
             raise RuntimeError("Retrieval experiments require RAGFlow and an imported dataset ID")
         if retrieval.rerank_mode == "ragflow_native" and not retrieval.rerank_id:
@@ -225,7 +235,16 @@ class BenchmarkRunner:
                 messages,
                 model=str(generator["model"]),
                 temperature=float(generator["temperature"]),
-                max_completion_tokens=int(generator["max_completion_tokens"]),
+                max_completion_tokens=(
+                    int(generator["max_completion_tokens"])
+                    if generator.get("max_completion_tokens") is not None
+                    else None
+                ),
+                max_tokens=(
+                    int(generator["max_tokens"])
+                    if generator.get("max_tokens") is not None
+                    else None
+                ),
                 enable_thinking=bool(generator["enable_thinking"]),
             )
             request_ids["generation"] = completion.request_id

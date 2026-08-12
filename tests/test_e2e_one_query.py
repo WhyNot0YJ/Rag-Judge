@@ -50,7 +50,7 @@ def test_one_multihop_query_crosses_every_live_boundary(
     generation = bailian_client.chat(
         messages,
         temperature=0.0,
-        max_completion_tokens=96,
+        max_tokens=96,
         enable_thinking=False,
     )
     assert generation.content.strip()

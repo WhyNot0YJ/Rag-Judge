@@ -66,7 +66,8 @@ def test_chat_sends_non_thinking_request_and_parses_usage() -> None:
     assert captured["authorization"] == "Bearer test-placeholder-not-a-real-key"
     payload = captured["payload"]
     assert isinstance(payload, dict)
-    assert payload["max_completion_tokens"] == 128
+    assert payload["max_tokens"] == 128
+    assert "max_completion_tokens" not in payload
     assert payload["enable_thinking"] is False
     assert payload["stream"] is False
     assert result.content == "answer"
@@ -75,6 +76,39 @@ def test_chat_sends_non_thinking_request_and_parses_usage() -> None:
     assert result.request_id == "req-chat"
     assert result.finish_reason == "stop"
     assert result.latency_ms >= 0
+
+
+def test_chat_keeps_max_completion_tokens_for_supported_judge_models() -> None:
+    captured: dict[str, object] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured["payload"] = __import__("json").loads(request.content)
+        return httpx.Response(
+            200,
+            json={
+                "model": "qwen3.7-plus",
+                "choices": [{"finish_reason": "stop", "message": {"content": "claim"}}],
+                "usage": {"prompt_tokens": 4, "completion_tokens": 2},
+            },
+            request=request,
+        )
+
+    http = _http("https://chat.test/v1/", httpx.MockTransport(handler))
+    client = BailianClient(
+        chat_base_url="https://chat.test/v1",
+        rerank_base_url="https://rerank.test/v1",
+        http_client=http,
+        rerank_http_client=_http("https://rerank.test/v1/", httpx.MockTransport(handler)),
+    )
+    client.chat(
+        [{"role": "user", "content": "extract claims"}],
+        model="qwen3.7-plus",
+        max_completion_tokens=2048,
+    )
+    payload = captured["payload"]
+    assert isinstance(payload, dict)
+    assert payload["max_completion_tokens"] == 2048
+    assert "max_tokens" not in payload
 
 
 def test_embeddings_are_sorted_by_response_index() -> None:

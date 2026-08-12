@@ -244,8 +244,10 @@ class BailianClient:
                 "enable_thinking": enable_thinking,
             }
         )
-        if token_limit is not None:
-            payload["max_completion_tokens"] = token_limit
+        if max_completion_tokens is not None:
+            payload["max_completion_tokens"] = max_completion_tokens
+        elif max_tokens is not None:
+            payload["max_tokens"] = max_tokens
 
         started = time.perf_counter()
         body, response = self._chat_http.request_json_with_response(

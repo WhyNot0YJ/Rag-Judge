@@ -7,7 +7,9 @@ bailian:
   generator:
     model: ${GENERATOR_MODEL:-qwen3-8b}
     temperature: 0.0
-    max_completion_tokens: 768
+    # qwen3-8b uses the legacy answer-length field. With thinking disabled,
+    # this is the complete visible output budget.
+    max_tokens: 768
     enable_thinking: false
   judge:
     model: ${JUDGE_MODEL:-qwen3.7-plus}

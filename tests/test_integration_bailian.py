@@ -23,7 +23,7 @@ def test_bailian_generator_returns_a_real_completion(bailian_client: BailianClie
     response = bailian_client.chat(
         [{"role": "user", "content": "Reply with exactly: OK"}],
         temperature=0.0,
-        max_completion_tokens=8,
+        max_tokens=8,
         enable_thinking=False,
     )
 
