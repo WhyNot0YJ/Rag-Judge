@@ -89,116 +89,120 @@ def main(argv: list[str] | None = None) -> int:
         ) from exc
     os.write(lock_fd, str(os.getpid()).encode("ascii"))
     os.close(lock_fd)
-    result_paths: dict[str, Path] = {}
-    runs: list[dict[str, Any]] = []
-    failures = 0
-    prepared: list[tuple[str, Path, Any]] = []
     try:
-        # Construct every runner before the first paid request. This catches a
-        # missing imported dataset or native reranker ID without burning the
-        # earlier closed/vector/hybrid experiment calls first.
-        for experiment in experiments:
-            output = stage_dir / f"{experiment}.jsonl"
-            prepared.append((experiment, output, create_runner(experiment, output_path=output)))
-        for experiment, output, runner in prepared:
-            summary = runner.run(limit=limit, resume=args.resume)
-            runs.append(asdict(summary))
-            result_paths[experiment] = output
-            failures += summary.failed_samples
-            if summary.failed_samples:
-                break
-    finally:
-        for _, _, runner in prepared:
-            runner.bailian.close()
-            if runner.ragflow is not None:
-                runner.ragflow.close()
-
-    evaluations: dict[str, Any] = {}
-    ragchecker_paths: dict[str, Path] = {}
-    if failures == 0 and not args.skip_evaluate:
-        validate_stage_scientific_contract(
-            args.stage,
-            limit=limit,
-            experiments=experiments,
-            output_root=args.output_root,
-            result_paths=result_paths,
-            prerequisite=prerequisite,
-        )
-        benchmark = load_yaml("configs/benchmark.yaml")
-        for experiment, result_path in result_paths.items():
-            evaluation = evaluate_experiment(
-                experiment,
-                [result_path],
-                output_dir=stage_dir / "ragchecker",
-                retrieval_only=args.retrieval_only,
-                resume=args.resume,
-                stability_repeats=int(benchmark["judge_stability"]["repeats"]),
-                stability_sample_size=int(benchmark["judge_stability"]["sample_size"]),
-                worker_python=args.worker_python,
-                strict=True,
-                expected_count=limit,
-            )
-            evaluations[experiment] = evaluation
-            if evaluation["ragchecker"] is not None:
-                ragchecker_paths[experiment] = (
-                    stage_dir / "ragchecker" / f"{experiment}.ragchecker.json"
+        result_paths: dict[str, Path] = {}
+        runs: list[dict[str, Any]] = []
+        failures = 0
+        prepared: list[tuple[str, Path, Any]] = []
+        try:
+            # Construct every runner before the first paid request. This catches a
+            # missing imported dataset or native reranker ID without burning the
+            # earlier closed/vector/hybrid experiment calls first.
+            for experiment in experiments:
+                output = stage_dir / f"{experiment}.jsonl"
+                prepared.append(
+                    (experiment, output, create_runner(experiment, output_path=output))
                 )
+            for experiment, output, runner in prepared:
+                summary = runner.run(limit=limit, resume=args.resume)
+                runs.append(asdict(summary))
+                result_paths[experiment] = output
+                failures += summary.failed_samples
+                if summary.failed_samples:
+                    break
+        finally:
+            for _, _, runner in prepared:
+                runner.bailian.close()
+                if runner.ragflow is not None:
+                    runner.ragflow.close()
 
-    report: dict[str, Any] | None = None
-    if failures == 0 and not args.skip_report:
-        report_dir = PROJECT_ROOT / "reports" / args.stage
-        report = generate_report(
-            result_paths,
-            ragchecker_artifacts=ragchecker_paths,
-            output_dir=report_dir,
-            region=os.getenv("BAILIAN_REGION") or None,
-            metadata={
-                "stage": args.stage,
-                "approved_full_budget_cny": approved_budget,
-            },
-            strict=True,
-            expected_experiments=experiments,
-            expected_count=limit,
-            canonical_output_dir=(
-                PROJECT_ROOT / "reports"
-                if args.stage in {"small", "full"}
-                else None
-            ),
-        )
-    completion_manifest: str | None = None
-    if (
-        failures == 0
-        and not args.skip_evaluate
-        and not args.skip_report
-        and not args.retrieval_only
-        and report is not None
-    ):
-        completion_manifest = str(
-            write_stage_completion(
+        evaluations: dict[str, Any] = {}
+        ragchecker_paths: dict[str, Path] = {}
+        if failures == 0 and not args.skip_evaluate:
+            validate_stage_scientific_contract(
                 args.stage,
                 limit=limit,
                 experiments=experiments,
                 output_root=args.output_root,
                 result_paths=result_paths,
-                evaluations=evaluations,
-                report=report,
-                approved_budget_cny=approved_budget,
                 prerequisite=prerequisite,
-            ).resolve()
-        )
-    output = {
-        "stage": args.stage,
-        "limit": limit,
-        "experiments": list(experiments),
-        "runs": runs,
-        "evaluations": evaluations,
-        "report": report,
-        "completion_manifest": completion_manifest,
-        "failed_samples": failures,
-    }
-    print(json.dumps(output, ensure_ascii=False, indent=2))
-    lock_path.unlink(missing_ok=True)
-    return 0 if failures == 0 else 1
+            )
+            benchmark = load_yaml("configs/benchmark.yaml")
+            for experiment, result_path in result_paths.items():
+                evaluation = evaluate_experiment(
+                    experiment,
+                    [result_path],
+                    output_dir=stage_dir / "ragchecker",
+                    retrieval_only=args.retrieval_only,
+                    resume=args.resume,
+                    stability_repeats=int(benchmark["judge_stability"]["repeats"]),
+                    stability_sample_size=int(benchmark["judge_stability"]["sample_size"]),
+                    worker_python=args.worker_python,
+                    strict=True,
+                    expected_count=limit,
+                )
+                evaluations[experiment] = evaluation
+                if evaluation["ragchecker"] is not None:
+                    ragchecker_paths[experiment] = (
+                        stage_dir / "ragchecker" / f"{experiment}.ragchecker.json"
+                    )
+
+        report: dict[str, Any] | None = None
+        if failures == 0 and not args.skip_report:
+            report_dir = PROJECT_ROOT / "reports" / args.stage
+            report = generate_report(
+                result_paths,
+                ragchecker_artifacts=ragchecker_paths,
+                output_dir=report_dir,
+                region=os.getenv("BAILIAN_REGION") or None,
+                metadata={
+                    "stage": args.stage,
+                    "approved_full_budget_cny": approved_budget,
+                },
+                strict=True,
+                expected_experiments=experiments,
+                expected_count=limit,
+                canonical_output_dir=(
+                    PROJECT_ROOT / "reports"
+                    if args.stage in {"small", "full"}
+                    else None
+                ),
+            )
+        completion_manifest: str | None = None
+        if (
+            failures == 0
+            and not args.skip_evaluate
+            and not args.skip_report
+            and not args.retrieval_only
+            and report is not None
+        ):
+            completion_manifest = str(
+                write_stage_completion(
+                    args.stage,
+                    limit=limit,
+                    experiments=experiments,
+                    output_root=args.output_root,
+                    result_paths=result_paths,
+                    evaluations=evaluations,
+                    report=report,
+                    approved_budget_cny=approved_budget,
+                    prerequisite=prerequisite,
+                ).resolve()
+            )
+        output = {
+            "stage": args.stage,
+            "limit": limit,
+            "experiments": list(experiments),
+            "runs": runs,
+            "evaluations": evaluations,
+            "report": report,
+            "completion_manifest": completion_manifest,
+            "failed_samples": failures,
+        }
+        print(json.dumps(output, ensure_ascii=False, indent=2))
+        return 0 if failures == 0 else 1
+    finally:
+        lock_path.unlink(missing_ok=True)
 
 
 if __name__ == "__main__":
