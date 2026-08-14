@@ -41,3 +41,10 @@ reports/secret_scan.json
 .vscode/
 .DS_Store
 Thumbs.db
+
+# Ad-hoc background run monitoring artifacts (pid/log files for long-running
+# stage invocations); never part of tracked results/reports.
+*.pid
+*.stdout.log
+*.stderr.log
+*_rerun.log
