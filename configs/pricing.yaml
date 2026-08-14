@@ -13,7 +13,7 @@ regions:
       output_le_256k: 8.0
       input_gt_256k: 6.0
       output_gt_256k: 24.0
-    qwen3.7-text-embedding:
+    text-embedding-v3:
       input: 0.5
     qwen3-rerank:
       input: 0.5

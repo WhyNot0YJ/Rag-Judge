@@ -17,15 +17,15 @@ bailian:
     max_completion_tokens: 2048
     enable_thinking: false
   embedding:
-    model: ${EMBEDDING_MODEL:-qwen3.7-text-embedding}
+    model: ${EMBEDDING_MODEL:-text-embedding-v3}
     dimensions: 1024
   reranker:
     model: ${RERANK_MODEL:-qwen3-rerank}
     instruct: Given a web search query, retrieve relevant passages that answer the query.
 ragflow:
   base_url: ${RAGFLOW_BASE_URL:-http://localhost:9380}
-  dataset_name: ${RAGFLOW_DATASET_NAME:-multihop-rag-benchmark-v2}
-  embedding_model: ${RAGFLOW_EMBEDDING_MODEL:-qwen3.7-text-embedding@OpenAI-API-Compatible}
+  dataset_name: ${RAGFLOW_DATASET_NAME:-multihop-rag-benchmark-tev3}
+  embedding_model: ${RAGFLOW_EMBEDDING_MODEL:-text-embedding-v3@Tongyi-Qianwen}
   rerank_id: ${RAGFLOW_RERANK_ID}
 http:
   timeout_seconds: 60

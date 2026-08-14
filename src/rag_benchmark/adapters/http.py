@@ -102,6 +102,7 @@ class SyncHTTPClient:
                 base_url=self.base_url,
                 headers=dict(headers or {}),
                 timeout=httpx.Timeout(timeout_seconds),
+                limits=httpx.Limits(max_keepalive_connections=20, keepalive_expiry=60.0),
             )
         else:
             self._client = client
