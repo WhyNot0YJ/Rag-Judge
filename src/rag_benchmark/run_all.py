@@ -77,6 +77,18 @@ def main(argv: list[str] | None = None) -> int:
 
     stage_dir = args.output_root / args.stage
     stage_dir.mkdir(parents=True, exist_ok=True)
+    lock_path = stage_dir / ".run.lock"
+    try:
+        lock_fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+    except FileExistsError as exc:
+        raise RuntimeError(
+            f"Refusing to start: a '{args.stage}' stage run lock already exists at {lock_path}. "
+            "Another process may be running this stage concurrently (this would duplicate paid "
+            "generation/judge calls). Confirm no other run_all process is active before deleting "
+            "the stale lock file and retrying."
+        ) from exc
+    os.write(lock_fd, str(os.getpid()).encode("ascii"))
+    os.close(lock_fd)
     result_paths: dict[str, Path] = {}
     runs: list[dict[str, Any]] = []
     failures = 0
@@ -185,6 +197,7 @@ def main(argv: list[str] | None = None) -> int:
         "failed_samples": failures,
     }
     print(json.dumps(output, ensure_ascii=False, indent=2))
+    lock_path.unlink(missing_ok=True)
     return 0 if failures == 0 else 1
 
 
