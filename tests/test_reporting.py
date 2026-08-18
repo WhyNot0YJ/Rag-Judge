@@ -481,3 +481,68 @@ def test_report_main_loads_local_env_before_region_default(
     )
 
     assert captured["region"] == "cn-beijing"
+
+
+def test_strict_gate_accepts_mixed_judge_models() -> None:
+    """Judge fallback may switch models mid-stage; provenance is still required."""
+    from rag_benchmark.adapters.ragchecker import METRIC_GROUPS
+    from rag_benchmark.reporting.report import _strict_release_errors
+
+    metrics = {
+        group: {metric: 1.0 for metric in metric_names}
+        for group, metric_names in METRIC_GROUPS.items()
+    }
+
+    def _summary(experiment: str, judge_model: str) -> dict[str, Any]:
+        return {
+            "input_errors": [],
+            "failed_records": 0,
+            "successful_records": 1,
+            "ragchecker": {
+                "status": "ok",
+                "errors": [],
+                "query_count": 1,
+                "stability": {"status": "ok"},
+                "metrics": metrics,
+                "metadata": {
+                    "experiment": experiment,
+                    "query_count": 1,
+                    "judge": {"model": judge_model},
+                },
+            },
+        }
+
+    experiments = {
+        "e0_closed": _summary("e0_closed", "qwen3.8-max"),
+        "e1_vector": _summary("e1_vector", "glm-5.2"),
+    }
+    records_by_experiment = {
+        experiment: [
+            {
+                "experiment": experiment,
+                "id": "q-1",
+                "status": "ok",
+                "generator_model": "qwen3:4b-instruct",
+                "embedding_model": "qwen3-embedding:0.6b",
+            }
+        ]
+        for experiment in experiments
+    }
+    payloads = {
+        experiment: {"results": [{"query_id": "q-1"}]} for experiment in experiments
+    }
+    context = {
+        "dataset_validation": {"valid": True, "official_complete": True},
+        "upstream_integrity": {"all_clean_and_locked": True},
+    }
+
+    errors = _strict_release_errors(
+        experiments,
+        records_by_experiment,
+        payloads,
+        context,
+        expected_experiments=("e0_closed", "e1_vector"),
+        expected_count=1,
+    )
+
+    assert errors == []

@@ -1638,8 +1638,10 @@ def _strict_release_errors(
         errors.append(f"generator model is missing or not controlled: {sorted(generator_models)}")
     if len(embedding_models) != 1:
         errors.append(f"embedding model is missing or not controlled: {sorted(embedding_models)}")
-    if len(judge_models) != 1:
-        errors.append(f"judge model is missing or not controlled: {sorted(judge_models)}")
+    # Judge singularity is intentionally NOT enforced: the judge auto-fallback
+    # chain may switch models mid-stage when free quota is exhausted, which the
+    # project owner accepts for this benchmark. Per-experiment provenance must
+    # still be recorded (checked above).
 
     dataset_validation = context.get("dataset_validation")
     if not isinstance(dataset_validation, Mapping) or not (

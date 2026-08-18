@@ -5,7 +5,6 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import shutil
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any
@@ -188,14 +187,13 @@ def main(argv: list[str] | None = None) -> int:
                     judge_attempt = next_index
                     previous_model = judge_chain[judge_attempt - 1]
                     next_model = judge_chain[judge_attempt]
-                    # A stage must be judged by exactly one model (report gate
-                    # enforces it), so switch the env var and re-evaluate every
-                    # experiment from scratch; generation results are reused.
+                    # Mixed judges within a stage are accepted by design; keep
+                    # completed evaluations and continue with the next model.
+                    # resume=True skips finished shards/experiments.
                     os.environ["JUDGE_MODEL"] = next_model
-                    shutil.rmtree(stage_dir / "ragchecker", ignore_errors=True)
                     print(
                         f"[judge-fallback] judge quota failure on {previous_model!r}; "
-                        f"switching to {next_model!r} and re-evaluating all experiments",
+                        f"switching to {next_model!r} and resuming evaluation",
                         flush=True,
                     )
 
