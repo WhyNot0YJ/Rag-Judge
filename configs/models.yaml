@@ -1,4 +1,10 @@
 schema_version: 1
+# Which backend serves the generator model consumed by BenchmarkRunner.
+# "bailian" keeps DashScope; "ollama" routes generation to a local Ollama
+# server (see local.ollama_base_url). The judge always stays on Bailian.
+generator_provider: ${GENERATOR_PROVIDER:-bailian}
+local:
+  ollama_base_url: ${OLLAMA_BASE_URL:-http://localhost:11434/v1}
 bailian:
   region: ${BAILIAN_REGION}
   workspace_id: ${BAILIAN_WORKSPACE_ID}

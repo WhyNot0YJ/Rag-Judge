@@ -15,6 +15,8 @@ from pathlib import Path
 from typing import Any
 
 from rag_benchmark.adapters.bailian import BailianClient
+from rag_benchmark.adapters.base import ChatClient
+from rag_benchmark.adapters.ollama import OllamaGeneratorClient
 from rag_benchmark.adapters.multihop import MultiHopAdapter
 from rag_benchmark.adapters.ragflow import RAGFlowClient
 from rag_benchmark.benchmark.experiments import (
@@ -172,7 +174,7 @@ class BenchmarkRunner:
         self,
         *,
         dataset: MultiHopAdapter,
-        bailian: BailianClient,
+        bailian: ChatClient,
         experiment: ExperimentConfig,
         output_path: str | Path,
         ragflow: RAGFlowClient | None = None,
@@ -672,9 +674,24 @@ def create_runner(
         dataset_provenance = dataset_provenance_from_state(state_path)
         dataset_id = str(dataset_provenance["dataset_id"])
         ragflow = RAGFlowClient(base_url=str(models["ragflow"]["base_url"]))
-    bailian: BailianClient | None = None
+    generator_provider = str(models.get("generator_provider") or "bailian").strip().lower()
+    if generator_provider not in {"bailian", "ollama"}:
+        raise ValueError(
+            f"Unsupported generator_provider {generator_provider!r}; expected 'bailian' or 'ollama'"
+        )
+    if generator_provider == "ollama" and experiment.retrieval.rerank_mode == "bailian_adapter":
+        raise RuntimeError(
+            "generator_provider=ollama cannot serve the bailian_adapter rerank "
+            "experiment; use ragflow_native reranking instead"
+        )
+    bailian: ChatClient | None = None
     try:
-        bailian = BailianClient()
+        if generator_provider == "ollama":
+            bailian = OllamaGeneratorClient(
+                base_url=str(models["local"]["ollama_base_url"]),
+            )
+        else:
+            bailian = BailianClient()
         return BenchmarkRunner(
             dataset=dataset,
             bailian=bailian,

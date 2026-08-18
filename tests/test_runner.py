@@ -285,3 +285,46 @@ def test_full_benchmark_requires_all_three_approval_signals(
     monkeypatch.setenv("FULL_BENCHMARK_APPROVED", "true")
     monkeypatch.setenv("FULL_BENCHMARK_BUDGET_CNY", "250")
     assert require_full_benchmark_approval(cli_approved=True) == 250.0
+
+
+_FIXTURES = Path(__file__).parent / "fixtures"
+
+
+def test_create_runner_builds_ollama_generator_when_configured(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from rag_benchmark.adapters.ollama import OllamaGeneratorClient
+    from rag_benchmark.benchmark.runner import create_runner
+
+    monkeypatch.setenv("GENERATOR_PROVIDER", "ollama")
+    monkeypatch.setenv("OLLAMA_BASE_URL", "http://127.0.0.1:11434/v1")
+
+    runner = create_runner(
+        "e0_closed",
+        output_path=tmp_path / "run.jsonl",
+        qa_path=_FIXTURES / "multihop_sample.json",
+        corpus_path=_FIXTURES / "corpus_sample.json",
+    )
+    try:
+        assert isinstance(runner.bailian, OllamaGeneratorClient)
+        assert runner.generator_model  # provider switch must not break the label
+    finally:
+        runner.bailian.close()
+
+
+def test_create_runner_rejects_unknown_generator_provider(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from rag_benchmark.benchmark.runner import create_runner
+
+    monkeypatch.setenv("GENERATOR_PROVIDER", "vllm")
+
+    with pytest.raises(ValueError, match="Unsupported generator_provider"):
+        create_runner(
+            "e0_closed",
+            output_path=tmp_path / "run.jsonl",
+            qa_path=_FIXTURES / "multihop_sample.json",
+            corpus_path=_FIXTURES / "corpus_sample.json",
+        )
