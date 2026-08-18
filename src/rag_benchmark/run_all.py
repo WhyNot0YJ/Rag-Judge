@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import shutil
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any
@@ -33,6 +34,33 @@ STAGE_PREREQUISITES = {
     "small": "validation",
     "full": "small",
 }
+
+# DashScope billing-exhaustion signatures embedded in worker errors. Only these
+# trigger a judge fallback; throttling (429/Throttling) stays with normal retries.
+QUOTA_ERROR_SIGNATURES = ("AllocationQuota", "Arrearage")
+
+
+def _is_quota_failure(exc: BaseException) -> bool:
+    """True when the exception chain carries a DashScope quota/arrears error."""
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        if any(signature in str(current) for signature in QUOTA_ERROR_SIGNATURES):
+            return True
+        current = current.__cause__ or current.__context__
+    return False
+
+
+def _judge_fallback_chain() -> list[str]:
+    """Ordered judge models: JUDGE_MODEL first, then JUDGE_FALLBACK_MODELS."""
+    chain = [os.getenv("JUDGE_MODEL", "").strip()]
+    chain += [m.strip() for m in os.getenv("JUDGE_FALLBACK_MODELS", "").split(",") if m.strip()]
+    deduped: list[str] = []
+    for model in chain:
+        if model and model not in deduped:
+            deduped.append(model)
+    return deduped
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -128,23 +156,47 @@ def main(argv: list[str] | None = None) -> int:
                 prerequisite=prerequisite,
             )
             benchmark = load_yaml("configs/benchmark.yaml")
-            for experiment, result_path in result_paths.items():
-                evaluation = evaluate_experiment(
-                    experiment,
-                    [result_path],
-                    output_dir=stage_dir / "ragchecker",
-                    retrieval_only=args.retrieval_only,
-                    resume=args.resume,
-                    stability_repeats=int(benchmark["judge_stability"]["repeats"]),
-                    stability_sample_size=int(benchmark["judge_stability"]["sample_size"]),
-                    worker_python=args.worker_python,
-                    strict=True,
-                    expected_count=limit,
-                )
-                evaluations[experiment] = evaluation
-                if evaluation["ragchecker"] is not None:
-                    ragchecker_paths[experiment] = (
-                        stage_dir / "ragchecker" / f"{experiment}.ragchecker.json"
+            judge_chain = _judge_fallback_chain()
+            judge_attempt = 0
+            while True:
+                try:
+                    evaluations = {}
+                    ragchecker_paths = {}
+                    for experiment, result_path in result_paths.items():
+                        evaluation = evaluate_experiment(
+                            experiment,
+                            [result_path],
+                            output_dir=stage_dir / "ragchecker",
+                            retrieval_only=args.retrieval_only,
+                            resume=args.resume,
+                            stability_repeats=int(benchmark["judge_stability"]["repeats"]),
+                            stability_sample_size=int(benchmark["judge_stability"]["sample_size"]),
+                            worker_python=args.worker_python,
+                            strict=True,
+                            expected_count=limit,
+                        )
+                        evaluations[experiment] = evaluation
+                        if evaluation["ragchecker"] is not None:
+                            ragchecker_paths[experiment] = (
+                                stage_dir / "ragchecker" / f"{experiment}.ragchecker.json"
+                            )
+                    break
+                except Exception as exc:
+                    next_index = judge_attempt + 1
+                    if not _is_quota_failure(exc) or next_index >= len(judge_chain):
+                        raise
+                    judge_attempt = next_index
+                    previous_model = judge_chain[judge_attempt - 1]
+                    next_model = judge_chain[judge_attempt]
+                    # A stage must be judged by exactly one model (report gate
+                    # enforces it), so switch the env var and re-evaluate every
+                    # experiment from scratch; generation results are reused.
+                    os.environ["JUDGE_MODEL"] = next_model
+                    shutil.rmtree(stage_dir / "ragchecker", ignore_errors=True)
+                    print(
+                        f"[judge-fallback] judge quota failure on {previous_model!r}; "
+                        f"switching to {next_model!r} and re-evaluating all experiments",
+                        flush=True,
                     )
 
         report: dict[str, Any] | None = None
