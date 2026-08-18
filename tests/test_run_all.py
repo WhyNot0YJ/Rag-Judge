@@ -154,7 +154,6 @@ def test_stage_completion_captures_and_validates_all_artifacts(tmp_path: Path) -
     assert manifest_path.is_file()
     assert completed["benchmark"]["e2_hybrid"]["successful_records"] == 1
     assert completed["metrics"]["e2_hybrid"]["ragchecker"]["metrics"]
-    assert completed["completion_fingerprint_sha256"]
 
 
 def test_scientific_contract_is_validated_before_report_publication(tmp_path: Path) -> None:
@@ -206,7 +205,7 @@ def test_stage_completion_hashes_canonical_report_bundle(tmp_path: Path) -> None
     )
     manifest = __import__("json").loads(manifest_path.read_text(encoding="utf-8"))
 
-    assert "canonical" in manifest["artifacts"]["report"]
+    assert "canonical.report" in manifest["artifacts"]["report"]
 
 
 def test_stage_completion_rejects_artifact_tampering(tmp_path: Path) -> None:
@@ -307,21 +306,6 @@ def test_run_all_checks_prerequisite_before_constructing_a_runner(
             ]
         )
     assert constructed is False
-
-
-def test_stage_cli_refuses_partial_completion_modes(tmp_path: Path) -> None:
-    import rag_benchmark.run_all as run_all
-
-    with pytest.raises(RuntimeError, match="benchmark, RAGChecker evaluation, and report"):
-        run_all.main(
-            [
-                "--stage",
-                "smoke",
-                "--output-root",
-                str(tmp_path / "results"),
-                "--skip-report",
-            ]
-        )
 
 
 def test_full_pipeline_requires_approval_before_any_mutation(

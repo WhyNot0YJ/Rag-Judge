@@ -186,7 +186,3 @@ class SyncHTTPClient:
                 response_body=_response_excerpt(response),
             )
         return value, response
-
-
-# More concise alias used by adapters and retained as part of the public API.
-HTTPClient = SyncHTTPClient

@@ -14,7 +14,6 @@ import subprocess
 import sys
 from collections import Counter
 from collections.abc import Mapping, Sequence
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -32,7 +31,13 @@ from rag_benchmark.evaluation.retrieval import (
     evaluate_results,
 )
 from rag_benchmark.evaluation.stats import latency_summary
-from rag_benchmark.io import atomic_write_json, atomic_write_text, iter_jsonl, read_json
+from rag_benchmark.io import (
+    atomic_write_json,
+    atomic_write_text,
+    iter_jsonl,
+    read_json,
+    utc_now_iso_z,
+)
 from rag_benchmark.reporting.bad_cases import (
     BAD_CASE_LABELS,
     extract_bad_cases,
@@ -44,10 +49,6 @@ from rag_benchmark.reporting.plots import generate_figures
 from rag_benchmark.settings import DEFAULT_EXTERNAL_DIR, PROJECT_ROOT, load_local_env
 
 ExperimentSources = Mapping[str, str | Path | Sequence[str | Path]]
-
-
-def _utc_now() -> str:
-    return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
 
 
 def _finite(value: Any) -> float | None:
@@ -1733,7 +1734,7 @@ def generate_report(
     report_base = {
         "schema_version": 1,
         "artifact_type": "ragflow_multihop_benchmark_report",
-        "generated_at": _utc_now(),
+        "generated_at": utc_now_iso_z(),
         "release_validated": strict,
         "context": context,
         "experiments": experiments,

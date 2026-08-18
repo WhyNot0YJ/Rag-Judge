@@ -14,11 +14,6 @@ context:
   max_chunks: 8
   max_characters: 24000
   format: numbered_plain_text_v1
-stages:
-  smoke: 5
-  validation: 30
-  small: 100
-  full: 2556
 judge_stability:
   sample_size: 5
   repeats: 2

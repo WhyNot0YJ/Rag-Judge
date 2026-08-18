@@ -12,7 +12,6 @@ import sys
 import time
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import asdict, dataclass
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -26,14 +25,10 @@ from rag_benchmark.adapters.ragchecker import (
     metric_selector_for_experiment,
     parse_ragchecker_metrics,
 )
-from rag_benchmark.io import atomic_write_json, iter_jsonl, read_json
+from rag_benchmark.io import atomic_write_json, iter_jsonl, read_json, utc_now_iso_z
 from rag_benchmark.models import BenchmarkResult
 from rag_benchmark.settings import PROJECT_ROOT
 from rag_benchmark.setup_eval import resolve_eval_python
-
-
-def _utc_now() -> str:
-    return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
 
 
 @dataclass(frozen=True)
@@ -446,7 +441,7 @@ def _evaluate_once(
     shard_directory = output_path.parent / f"{output_path.stem}.shards"
     shard_directory.mkdir(parents=True, exist_ok=True)
     metric_selector = metric_selector_for_experiment(experiment)
-    started_at = _utc_now()
+    started_at = utc_now_iso_z()
     wall_started = time.perf_counter()
     all_results: list[Mapping[str, Any]] = []
     telemetry_items: list[Mapping[str, Any]] = []
@@ -485,7 +480,7 @@ def _evaluate_once(
                 "fingerprint": fingerprint,
                 "query_ids": expected_ids,
                 "metric_selector": metric_selector,
-                "started_at": _utc_now(),
+                "started_at": utc_now_iso_z(),
             }
             atomic_write_json(state_path, state)
             try:
@@ -506,7 +501,7 @@ def _evaluate_once(
                 state.update(
                     {
                         "status": "complete",
-                        "completed_at": _utc_now(),
+                        "completed_at": utc_now_iso_z(),
                         "worker_telemetry": dict(worker_telemetry),
                     }
                 )
@@ -515,7 +510,7 @@ def _evaluate_once(
                 state.update(
                     {
                         "status": "failed",
-                        "failed_at": _utc_now(),
+                        "failed_at": utc_now_iso_z(),
                         "error": {"type": type(exc).__name__, "message": _redact_secret(str(exc))},
                     }
                 )
@@ -531,7 +526,7 @@ def _evaluate_once(
     # Preserve the official top-level RAGResults shape.  Explicit nulls are
     # intentional for metrics that E0 cannot define.
     atomic_write_json(output_path, {"results": all_results, "metrics": aggregate})
-    completed_at = _utc_now()
+    completed_at = utc_now_iso_z()
     elapsed_ms = (time.perf_counter() - wall_started) * 1000.0
     metadata = {
         "schema_version": 1,
@@ -704,7 +699,7 @@ def evaluate_ragchecker(
             },
             "measurements": measurements,
             "metric_drift": _stability_metric_summary(measurements),
-            "generated_at": _utc_now(),
+            "generated_at": utc_now_iso_z(),
         }
         stability_path = _stability_path(destination)
         atomic_write_json(stability_path, stability)

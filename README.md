@@ -119,7 +119,7 @@ source .venv/bin/activate
 python -m pip install uv==0.8.22
 python -m uv sync --extra dev --frozen
 python -m rag_benchmark.setup_eval
-bash scripts/bootstrap.sh
+make bootstrap
 cp .env.example .env
 ```
 
@@ -130,7 +130,7 @@ explicitly record a reviewed change. Inject secrets into the current process:
 ```bash
 read -rsp 'Bailian API key: ' DASHSCOPE_API_KEY; echo
 export DASHSCOPE_API_KEY
-bash scripts/start_ragflow.sh
+make start
 ```
 
 Complete the one-time RAGFlow setup below, then inject its public API key without
@@ -139,9 +139,9 @@ printing it:
 ```bash
 read -rsp 'RAGFlow API key: ' RAGFLOW_API_KEY; echo
 export RAGFLOW_API_KEY
-bash scripts/check_env.sh
-bash scripts/import_dataset.sh
-bash scripts/smoke_test.sh
+make check
+make import
+make smoke
 ```
 
 ### PowerShell (Windows)
@@ -355,7 +355,7 @@ artifact, and the shared model/prompt/dataset/source-tree contract before making
 an external request. Run Smoke, then Validation, then Small; `make full` accepts
 only a matching completed Small stage.
 
-`scripts/run_all.sh` and `scripts/run_all.ps1` default to the smoke stage when no
+`scripts/run_all.ps1` and `make smoke` default to the smoke stage when no
 arguments are supplied. Full execution has a three-part gate: the CLI must pass
 `--require-full-approval`, `FULL_BENCHMARK_APPROVED` must equal `true`, and
 `FULL_BENCHMARK_BUDGET_CNY` must be the positive amount explicitly approved by
@@ -379,9 +379,9 @@ official prices before granting approval. Never bypass this guard in automation.
 Run one experiment directly, with durable per-query persistence:
 
 ```bash
-python -m benchmark --experiment e2_hybrid --limit 10
-python -m benchmark --experiment e2_hybrid --limit 10 --resume
-python -m benchmark --experiment e2_hybrid --start-index 10 --limit 20 --resume
+rag-benchmark --experiment e2_hybrid --limit 10
+rag-benchmark --experiment e2_hybrid --limit 10 --resume
+rag-benchmark --experiment e2_hybrid --start-index 10 --limit 20 --resume
 ```
 
 The runner supports `--experiment`, `--limit`, `--start-index`, `--resume`, and
@@ -411,13 +411,13 @@ retrying Bailian `custom_llm_api_func`. Both claim extraction and checking use
 Run evaluation and reporting separately when needed:
 
 ```bash
-bash scripts/evaluate.sh
-bash scripts/report.sh
+make evaluate
+make report
 ```
 
-With no arguments these wrappers select the completed `small` stage, avoiding
-accidental cross-stage aggregation. GNU Make uses the same default; override it
-explicitly, for example `make evaluate STAGE=validation`.
+With no arguments these targets select the completed `small` stage, avoiding
+accidental cross-stage aggregation. Override the stage explicitly, for example
+`make evaluate STAGE=validation`.
 
 The evaluator checkpoints shards for resume. A deterministic small subset is
 judged repeatedly to produce a stability report; the report records provider,
@@ -548,7 +548,7 @@ environment.
 
 ```text
 configs/                 versioned models, experiments, pricing, Compose override
-scripts/                 Bash and PowerShell thin wrappers
+scripts/                 PowerShell thin wrappers
 src/rag_benchmark/       adapters, importer, runner, evaluation, reporting
 tests/                   offline, integration, and E2E tests
 data/raw/                checksummed downloaded data (gitignored)
@@ -581,14 +581,6 @@ is running with `docker info`, inspect `docker compose ps` and logs in the pinne
 `../external/ragflow/docker` checkout, and ensure ports 80 and 9380 are free. The
 integration override publishes only those two RAGFlow endpoints on
 `127.0.0.1`; infrastructure services and HTTPS 443 are not host-published.
-
-**Safe Compose project migration.** Older checkouts used Compose's implicit
-project name `docker`. `make start` now refuses to start a second isolated stack
-while legacy-project containers exist, so it cannot silently create empty new
-volumes beside existing data. Inspect the legacy stack and its `docker_*` named
-volumes, stop it with the exact legacy Compose files (never `down -v`), and copy or
-rename persistent volumes deliberately before retrying. This repository never
-deletes, moves, or rewrites legacy volumes automatically.
 
 **The UI opens but public API calls return 401/403.** A UI login session is not a
 public API token. Create a RAGFlow API token and export `RAGFLOW_API_KEY` into the

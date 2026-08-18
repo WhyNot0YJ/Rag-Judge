@@ -150,19 +150,6 @@ def test_compose_configuration_rejects_private_service_host_port(
     assert result["unexpected_published_services"] == ["mysql"]
 
 
-def test_legacy_migration_guard_never_invokes_destructive_command(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(
-        ops,
-        "_compose_project_has_containers",
-        lambda name: name == ops.LEGACY_COMPOSE_PROJECT_NAME,
-    )
-
-    with pytest.raises(RuntimeError, match="no volume has been deleted or moved automatically"):
-        ops._legacy_migration_guard()
-
-
 def test_compose_image_provenance_records_repo_digests(monkeypatch: pytest.MonkeyPatch) -> None:
     responses = iter(
         [

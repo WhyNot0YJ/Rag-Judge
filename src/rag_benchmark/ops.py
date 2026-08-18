@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import os
 import platform
@@ -15,7 +14,7 @@ from typing import Any
 
 import psutil
 
-from rag_benchmark.io import atomic_write_json
+from rag_benchmark.io import atomic_write_json, file_sha256
 from rag_benchmark.settings import (
     DEFAULT_EXTERNAL_DIR,
     PROJECT_ROOT,
@@ -26,7 +25,6 @@ from rag_benchmark.settings import (
 from rag_benchmark.setup_eval import resolve_eval_python
 
 COMPOSE_PROJECT_NAME = "ragflow-multihop-benchmark"
-LEGACY_COMPOSE_PROJECT_NAME = "docker"
 MINIMUM_COMPOSE_VERSION = (2, 24, 4)
 MINIMUM_GIT_VERSION = (2, 40, 0)
 SUPPORTED_PYTHON_MIN = (3, 10)
@@ -84,14 +82,6 @@ def _parse_version(value: str) -> tuple[int, int, int] | None:
     return tuple(int(part) for part in match.groups())  # type: ignore[return-value]
 
 
-def _sha256_file(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as stream:
-        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
-
-
 def integrity(external_dir: Path = DEFAULT_EXTERNAL_DIR) -> dict[str, Any]:
     lock = load_yaml("upstreams.lock.yaml")
     repositories: dict[str, Any] = {}
@@ -144,7 +134,7 @@ def dataset_integrity(project_root: Path = PROJECT_ROOT) -> dict[str, Any]:
         present = path.is_file()
         actual_size = path.stat().st_size if present else None
         size_matches = actual_size == int(spec["size"])
-        actual_sha256 = _sha256_file(path) if present and size_matches else None
+        actual_sha256 = file_sha256(path) if present and size_matches else None
         sha256_matches = actual_sha256 == str(spec["sha256"])
         verified = present and size_matches and sha256_matches
         files[str(filename)] = {
@@ -501,29 +491,11 @@ def environment_check() -> dict[str, Any]:
         "configuration": live_configuration,
         "dataset_integrity": dataset,
         "compose_configuration": compose_configuration,
-        "compose_image_provenance": [
-            *compose_image_provenance(COMPOSE_PROJECT_NAME),
-            *compose_image_provenance(LEGACY_COMPOSE_PROJECT_NAME),
-        ],
+        "compose_image_provenance": compose_image_provenance(COMPOSE_PROJECT_NAME),
         "upstream_integrity": upstream["all_clean_and_locked"],
     }
     atomic_write_json(PROJECT_ROOT / "reports" / "environment.json", report)
     return report
-
-
-def _compose_project_has_containers(project_name: str) -> bool:
-    result = _command(
-        [
-            "docker",
-            "ps",
-            "-a",
-            "--filter",
-            f"label=com.docker.compose.project={project_name}",
-            "--format",
-            "{{.ID}}",
-        ]
-    )
-    return result.returncode == 0 and bool(result.stdout.strip())
 
 
 def compose_image_provenance(project_name: str = COMPOSE_PROJECT_NAME) -> list[dict[str, Any]]:
@@ -593,20 +565,6 @@ def compose_image_provenance(project_name: str = COMPOSE_PROJECT_NAME) -> list[d
     return sorted(provenance, key=lambda item: str(item.get("service") or ""))
 
 
-def _legacy_migration_guard() -> None:
-    """Refuse an implicit namespace migration that could orphan persistent data."""
-
-    if not _compose_project_has_containers(COMPOSE_PROJECT_NAME) and _compose_project_has_containers(
-        LEGACY_COMPOSE_PROJECT_NAME
-    ):
-        raise RuntimeError(
-            "Legacy RAGFlow Compose project 'docker' exists while the isolated project "
-            f"'{COMPOSE_PROJECT_NAME}' does not. Stop it explicitly with the exact legacy "
-            "Compose files, then migrate its named volumes deliberately; no volume has been "
-            "deleted or moved automatically. See README 'Safe Compose project migration'."
-        )
-
-
 def compose(action: str, external_dir: Path = DEFAULT_EXTERNAL_DIR) -> None:
     if action not in {"up", "down"}:
         raise ValueError(action)
@@ -626,8 +584,6 @@ def compose(action: str, external_dir: Path = DEFAULT_EXTERNAL_DIR) -> None:
         and rendered["project_name"]
     ):
         raise RuntimeError("Compose configuration failed syntax, project-name, or port-safety validation")
-    if action == "up":
-        _legacy_migration_guard()
     command.append(action)
     if action == "up":
         command.append("-d")

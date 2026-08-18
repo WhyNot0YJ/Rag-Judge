@@ -9,27 +9,28 @@ import os
 import shutil
 import time
 from collections.abc import Callable, Mapping, Sequence
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 from rag_benchmark.adapters.ragflow import RAGFlowClient
 from rag_benchmark.benchmark.runner import integration_tree_sha256
-from rag_benchmark.governance import require_full_benchmark_approval
-from rag_benchmark.io import atomic_write_json, latest_jsonl_by_key, read_json
+from rag_benchmark.io import (
+    atomic_write_json,
+    file_sha256,
+    latest_jsonl_by_key,
+    read_json,
+    utc_now_iso,
+)
 from rag_benchmark.ops import compose, environment_check, integrity, secret_scan
 from rag_benchmark.settings import (
     PROJECT_ROOT,
     load_local_env,
     load_yaml,
+    require_full_benchmark_approval,
     require_secret,
     resolve_bailian_endpoints,
 )
 from rag_benchmark.setup_eval import resolve_eval_python
-
-
-def _utc_now() -> str:
-    return datetime.now(timezone.utc).isoformat()
 
 
 def _canonical_sha256(value: Any) -> str:
@@ -40,14 +41,6 @@ def _canonical_sha256(value: Any) -> str:
         separators=(",", ":"),
     ).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()
-
-
-def _file_sha256(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as stream:
-        for block in iter(lambda: stream.read(1024 * 1024), b""):
-            digest.update(block)
-    return digest.hexdigest()
 
 
 def _display_path(path: Path) -> str:
@@ -67,7 +60,7 @@ def _artifact(path: str | os.PathLike[str]) -> dict[str, str]:
     resolved = _resolve_artifact_path(path)
     if not resolved.is_file():
         raise RuntimeError(f"Required stage artifact is missing: {resolved}")
-    return {"path": _display_path(resolved), "sha256": _file_sha256(resolved)}
+    return {"path": _display_path(resolved), "sha256": file_sha256(resolved)}
 
 
 def _current_shared_contract() -> dict[str, Any]:
@@ -126,7 +119,7 @@ def _source_tree_sha256() -> str:
     contract = [
         {
             "path": path.relative_to(PROJECT_ROOT).as_posix(),
-            "sha256": _file_sha256(path),
+            "sha256": file_sha256(path),
         }
         for path in sorted(relevant)
     ]
@@ -202,22 +195,10 @@ def _verify_artifact(record: Mapping[str, Any], *, label: str) -> Path:
     path = _resolve_artifact_path(raw_path)
     if not path.is_file():
         raise RuntimeError(f"Stage prerequisite artifact is missing for {label}: {path}")
-    actual = _file_sha256(path)
+    actual = file_sha256(path)
     if actual != expected:
         raise RuntimeError(f"Stage prerequisite artifact changed for {label}: {path}")
     return path
-
-
-def _verify_artifact_tree(value: Any, *, label: str) -> None:
-    if isinstance(value, Mapping):
-        if set(value) == {"path", "sha256"}:
-            _verify_artifact(value, label=label)
-            return
-        for key, child in value.items():
-            _verify_artifact_tree(child, label=f"{label}.{key}")
-    elif isinstance(value, list):
-        for index, child in enumerate(value):
-            _verify_artifact_tree(child, label=f"{label}[{index}]")
 
 
 def validate_stage_completion(
@@ -238,10 +219,6 @@ def validate_stage_completion(
     value = read_json(path)
     if not isinstance(value, dict):
         raise RuntimeError(f"Invalid stage completion manifest: {path}")
-    fingerprint = value.get("completion_fingerprint_sha256")
-    unsigned = {key: item for key, item in value.items() if key != "completion_fingerprint_sha256"}
-    if fingerprint != _canonical_sha256(unsigned):
-        raise RuntimeError(f"Stage completion manifest fingerprint is invalid: {path}")
     if (
         value.get("status") != "completed"
         or value.get("stage") != stage
@@ -255,10 +232,14 @@ def validate_stage_completion(
             f"Stage prerequisite {stage!r} was produced by different code, model, "
             "benchmark, dataset lock, or configuration; rerun the stage"
         )
-    artifacts = value.get("artifacts")
-    if not isinstance(artifacts, Mapping):
-        raise RuntimeError(f"Stage completion has no artifact fingerprint tree: {path}")
-    _verify_artifact_tree(artifacts, label=f"stage.{stage}")
+    report_artifacts = (value.get("artifacts") or {}).get("report")
+    if not isinstance(report_artifacts, Mapping):
+        raise RuntimeError(f"Stage completion has no report artifact records: {path}")
+    for label, record in report_artifacts.items():
+        _verify_artifact(record, label=f"report.{label}")
+    prerequisite = value.get("prerequisite")
+    if isinstance(prerequisite, Mapping):
+        _verify_artifact(prerequisite.get("manifest_artifact", {}), label="prerequisite.manifest")
 
     benchmark = value.get("benchmark")
     if not isinstance(benchmark, Mapping) or set(benchmark) != set(experiments):
@@ -295,6 +276,15 @@ def validate_stage_completion(
                 f"Stage result rows no longer satisfy {experiment!r}: "
                 f"expected {limit} successful unique rows, found {successful}/{len(rows)}"
             )
+    evaluation = value.get("evaluation")
+    if not isinstance(evaluation, Mapping) or set(evaluation) != set(experiments):
+        raise RuntimeError(f"Stage completion is missing evaluation experiments: {path}")
+    for experiment in experiments:
+        item = evaluation[experiment]
+        if not isinstance(item, Mapping) or not isinstance(item.get("artifacts"), Mapping):
+            raise RuntimeError(f"Stage completion has no evaluation artifacts for {experiment!r}")
+        for label, record in item["artifacts"].items():
+            _verify_artifact(record, label=f"evaluation.{experiment}.{label}")
     return value
 
 
@@ -331,24 +321,26 @@ def _report_artifacts(report: Mapping[str, Any]) -> dict[str, Any]:
     figures = report.get("figures")
     if not isinstance(figures, Mapping) or not figures:
         raise RuntimeError("A complete stage report must contain generated figures")
-    artifacts["figures"] = {
-        str(name): _artifact(str(path)) for name, path in figures.items()
-    }
+    artifacts.update(
+        {f"figure.{name}": _artifact(str(path)) for name, path in figures.items()}
+    )
     canonical = report.get("canonical")
     if isinstance(canonical, Mapping):
         canonical_figures = canonical.get("figures")
         if not isinstance(canonical_figures, Mapping) or not canonical_figures:
             raise RuntimeError("Canonical report bundle has no generated figures")
-        artifacts["canonical"] = {
-            **{
-                name: _artifact(str(canonical[name]))
+        artifacts.update(
+            {
+                f"canonical.{name}": _artifact(str(canonical[name]))
                 for name in ("report", "summary", "results", "bad_cases")
-            },
-            "figures": {
-                str(name): _artifact(str(path))
+            }
+        )
+        artifacts.update(
+            {
+                f"canonical.figure.{name}": _artifact(str(path))
                 for name, path in canonical_figures.items()
-            },
-        }
+            }
+        )
     return artifacts
 
 
@@ -423,7 +415,6 @@ def write_stage_completion(
     )
     benchmark: dict[str, Any] = {}
     evaluation_records: dict[str, Any] = {}
-    artifact_tree: dict[str, Any] = {"benchmark": {}, "evaluation": {}}
     for experiment in experiments:
         result_path = result_paths[experiment]
         run_manifest_path = result_path.with_suffix(".manifest.json")
@@ -446,10 +437,6 @@ def write_stage_completion(
             "result_artifact": result_artifact,
             "run_manifest_artifact": run_manifest_artifact,
         }
-        artifact_tree["benchmark"][experiment] = {
-            "result": result_artifact,
-            "run_manifest": run_manifest_artifact,
-        }
 
         evaluation = evaluations[experiment]
         if evaluation.get("records") != limit:
@@ -465,10 +452,8 @@ def write_stage_completion(
             "records": evaluation["records"],
             "artifacts": _evaluation_artifacts(evaluation),
         }
-        artifact_tree["evaluation"][experiment] = evaluation_records[experiment]["artifacts"]
 
     report_artifacts = _report_artifacts(report)
-    artifact_tree["report"] = report_artifacts
     report_payload = read_json(_resolve_artifact_path(str(report["results"])))
     if not isinstance(report_payload, Mapping):
         raise RuntimeError("Generated report results artifact is not a JSON object")
@@ -504,19 +489,15 @@ def write_stage_completion(
         prerequisite_path = stage_manifest_path(output_root, prerequisite_stage)
         prerequisite_record = {
             "stage": prerequisite_stage,
-            "completion_fingerprint_sha256": prerequisite.get(
-                "completion_fingerprint_sha256"
-            ),
             "manifest_artifact": _artifact(prerequisite_path),
         }
-        artifact_tree["prerequisite"] = prerequisite_record["manifest_artifact"]
 
     manifest: dict[str, Any] = {
         "schema_version": 1,
         "artifact_type": "benchmark_stage_completion",
         "stage": stage,
         "status": "completed",
-        "completed_at": _utc_now(),
+        "completed_at": utc_now_iso(),
         "limit": limit,
         "experiments": list(experiments),
         "approved_full_budget_cny": approved_budget_cny,
@@ -530,9 +511,8 @@ def write_stage_completion(
         "evaluation": evaluation_records,
         "report": dict(report),
         "metrics": metrics,
-        "artifacts": artifact_tree,
+        "artifacts": {"report": report_artifacts},
     }
-    manifest["completion_fingerprint_sha256"] = _canonical_sha256(manifest)
     destination = stage_manifest_path(output_root, stage)
     atomic_write_json(destination, manifest)
     return destination

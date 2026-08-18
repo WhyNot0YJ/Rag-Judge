@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import time
+from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
@@ -17,7 +18,7 @@ from rag_benchmark.evaluation.ragchecker import (
     RAGCheckerWorkerConfig,
     evaluate_ragchecker,
 )
-from rag_benchmark.models import BenchmarkResult, context_to_dict, evidence_to_dict
+from rag_benchmark.models import BenchmarkResult
 
 pytestmark = pytest.mark.e2e
 
@@ -60,8 +61,8 @@ def test_one_multihop_query_crosses_every_live_boundary(
         source_index=sample.source_index,
         query=sample.query,
         gt_answer=sample.ground_truth_answer,
-        gold_evidence=[evidence_to_dict(item) for item in sample.gold_evidence],
-        retrieved_context=[context_to_dict(item) for item in retrieval.contexts],
+        gold_evidence=[asdict(item) for item in sample.gold_evidence],
+        retrieved_context=[asdict(item) for item in retrieval.contexts],
         response=generation.content,
         experiment="e2e_test_hybrid",
         retrieval_latency_ms=retrieval.latency_ms,

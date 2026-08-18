@@ -9,8 +9,7 @@ from pathlib import Path
 
 from rag_benchmark.benchmark.experiments import EXPERIMENT_FILES
 from rag_benchmark.benchmark.runner import create_runner
-from rag_benchmark.governance import require_full_benchmark_approval
-from rag_benchmark.settings import PROJECT_ROOT
+from rag_benchmark.settings import PROJECT_ROOT, require_full_benchmark_approval
 
 
 def build_parser() -> argparse.ArgumentParser:

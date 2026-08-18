@@ -9,9 +9,9 @@ import pytest
 from rag_benchmark.adapters.bailian import BailianUsage, ChatResponse
 from rag_benchmark.benchmark.experiments import load_experiment
 from rag_benchmark.benchmark.runner import BenchmarkRunner, dataset_provenance_from_state
-from rag_benchmark.governance import require_full_benchmark_approval
 from rag_benchmark.io import latest_jsonl_by_key
 from rag_benchmark.models import BenchmarkSample, RetrievedContext
+from rag_benchmark.settings import require_full_benchmark_approval
 
 
 class FakeDataset:

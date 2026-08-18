@@ -29,7 +29,7 @@ def evaluate_experiment(
     paths: list[Path],
     *,
     output_dir: Path,
-    retrieval_only: bool,
+    retrieval_only: bool = False,
     resume: bool,
     stability_repeats: int,
     stability_sample_size: int,

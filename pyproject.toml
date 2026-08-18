@@ -42,7 +42,7 @@ rag-import = "rag_benchmark.ingestion.importer:main"
 rag-report = "rag_benchmark.reporting.report:main"
 
 [tool.hatch.build.targets.wheel]
-packages = ["src/rag_benchmark", "src/benchmark"]
+packages = ["src/rag_benchmark"]
 
 [tool.hatch.metadata]
 allow-direct-references = true

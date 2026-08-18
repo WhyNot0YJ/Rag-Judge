@@ -72,7 +72,6 @@ def test_context_without_upstream_id_gets_deterministic_local_id() -> None:
     ("experiment", "expected"),
     [
         ("e0_closed", OVERALL_METRICS),
-        ("closed-book", OVERALL_METRICS),
         ("e1_vector", ALL_METRICS),
         ("e2_hybrid", ALL_METRICS),
         ("e3_reranker", ALL_METRICS),

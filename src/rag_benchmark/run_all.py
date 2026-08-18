@@ -11,14 +11,18 @@ from typing import Any
 
 from rag_benchmark.benchmark.runner import create_runner
 from rag_benchmark.evaluation.cli import evaluate_experiment
-from rag_benchmark.governance import require_full_benchmark_approval
 from rag_benchmark.pipeline import (
     validate_stage_completion,
     validate_stage_scientific_contract,
     write_stage_completion,
 )
 from rag_benchmark.reporting.report import generate_report
-from rag_benchmark.settings import PROJECT_ROOT, load_local_env, load_yaml
+from rag_benchmark.settings import (
+    PROJECT_ROOT,
+    load_local_env,
+    load_yaml,
+    require_full_benchmark_approval,
+)
 from rag_benchmark.setup_eval import resolve_eval_python
 
 ALL_EXPERIMENTS = ("e0_closed", "e1_vector", "e2_hybrid", "e3_reranker", "oracle")
@@ -66,9 +70,6 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--stage", choices=tuple(STAGES), default="smoke")
     parser.add_argument("--resume", action=argparse.BooleanOptionalAction, default=True)
-    parser.add_argument("--skip-evaluate", action="store_true")
-    parser.add_argument("--skip-report", action="store_true")
-    parser.add_argument("--retrieval-only", action="store_true")
     parser.add_argument("--worker-python", default=resolve_eval_python())
     parser.add_argument("--require-full-approval", action="store_true")
     parser.add_argument("--output-root", type=Path, default=PROJECT_ROOT / "results")
@@ -83,11 +84,6 @@ def main(argv: list[str] | None = None) -> int:
     if args.stage == "full":
         approved_budget = require_full_benchmark_approval(
             cli_approved=args.require_full_approval
-        )
-    if args.skip_evaluate or args.skip_report or args.retrieval_only:
-        raise RuntimeError(
-            "Staged execution must run benchmark, RAGChecker evaluation, and report together; "
-            "use the component CLIs for diagnostic partial runs"
         )
     prerequisite: dict[str, Any] | None = None
     prerequisite_stage = STAGE_PREREQUISITES.get(args.stage)
@@ -145,7 +141,7 @@ def main(argv: list[str] | None = None) -> int:
 
         evaluations: dict[str, Any] = {}
         ragchecker_paths: dict[str, Path] = {}
-        if failures == 0 and not args.skip_evaluate:
+        if failures == 0:
             validate_stage_scientific_contract(
                 args.stage,
                 limit=limit,
@@ -166,7 +162,6 @@ def main(argv: list[str] | None = None) -> int:
                             experiment,
                             [result_path],
                             output_dir=stage_dir / "ragchecker",
-                            retrieval_only=args.retrieval_only,
                             resume=args.resume,
                             stability_repeats=int(benchmark["judge_stability"]["repeats"]),
                             stability_sample_size=int(benchmark["judge_stability"]["sample_size"]),
@@ -198,7 +193,7 @@ def main(argv: list[str] | None = None) -> int:
                     )
 
         report: dict[str, Any] | None = None
-        if failures == 0 and not args.skip_report:
+        if failures == 0:
             report_dir = PROJECT_ROOT / "reports" / args.stage
             report = generate_report(
                 result_paths,
@@ -219,13 +214,7 @@ def main(argv: list[str] | None = None) -> int:
                 ),
             )
         completion_manifest: str | None = None
-        if (
-            failures == 0
-            and not args.skip_evaluate
-            and not args.skip_report
-            and not args.retrieval_only
-            and report is not None
-        ):
+        if failures == 0 and report is not None:
             completion_manifest = str(
                 write_stage_completion(
                     args.stage,

@@ -10,14 +10,13 @@ import subprocess
 import time
 from collections.abc import Iterable
 from dataclasses import asdict, dataclass, replace
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 from rag_benchmark.adapters.bailian import BailianClient
 from rag_benchmark.adapters.base import ChatClient
-from rag_benchmark.adapters.ollama import OllamaGeneratorClient
 from rag_benchmark.adapters.multihop import MultiHopAdapter
+from rag_benchmark.adapters.ollama import OllamaGeneratorClient
 from rag_benchmark.adapters.ragflow import RAGFlowClient
 from rag_benchmark.benchmark.experiments import (
     ExperimentConfig,
@@ -30,22 +29,17 @@ from rag_benchmark.io import (
     atomic_write_json,
     latest_jsonl_by_key,
     read_json,
+    utc_now_iso,
 )
 from rag_benchmark.models import (
     BenchmarkResult,
     BenchmarkSample,
     RetrievedContext,
-    context_to_dict,
-    evidence_to_dict,
 )
 from rag_benchmark.settings import PROJECT_ROOT, load_yaml
 
 _SECRET_TOKEN = re.compile(r"(?i)\b(?:sk|ak)-[A-Za-z0-9_-]{8,}\b")
 _RETRIEVAL_METRIC_DEPTH = 10
-
-
-def _utc_now() -> str:
-    return datetime.now(timezone.utc).isoformat()
 
 
 def _safe_error(exc: Exception) -> dict[str, str]:
@@ -333,7 +327,7 @@ class BenchmarkRunner:
         return contexts, telemetry
 
     def _run_sample(self, sample: BenchmarkSample) -> BenchmarkResult:
-        started_at = _utc_now()
+        started_at = utc_now_iso()
         started = time.perf_counter()
         retrieval_latency: float | None = None
         rerank_latency: float | None = None
@@ -397,8 +391,8 @@ class BenchmarkRunner:
                 id=sample.id,
                 query=sample.query,
                 gt_answer=sample.ground_truth_answer,
-                gold_evidence=[evidence_to_dict(item) for item in sample.gold_evidence],
-                retrieved_context=[context_to_dict(item) for item in selected_contexts],
+                gold_evidence=[asdict(item) for item in sample.gold_evidence],
+                retrieved_context=[asdict(item) for item in selected_contexts],
                 response=completion.content,
                 experiment=self.experiment.id,
                 retrieval_latency_ms=retrieval_latency,
@@ -410,12 +404,12 @@ class BenchmarkRunner:
                 generator_model=completion.model,
                 embedding_model=self.embedding_model,
                 rerank_model=self.rerank_model,
-                retrieval_candidates=[context_to_dict(item) for item in retrieval_candidates],
+                retrieval_candidates=[asdict(item) for item in retrieval_candidates],
                 status="ok",
                 source_index=sample.source_index,
                 question_type=str(sample.metadata.get("question_type") or ""),
                 started_at=started_at,
-                completed_at=_utc_now(),
+                completed_at=utc_now_iso(),
                 request_ids=request_ids,
                 metadata=metadata,
             )
@@ -433,8 +427,8 @@ class BenchmarkRunner:
                 id=sample.id,
                 query=sample.query,
                 gt_answer=sample.ground_truth_answer,
-                gold_evidence=[evidence_to_dict(item) for item in sample.gold_evidence],
-                retrieved_context=[context_to_dict(item) for item in selected_contexts],
+                gold_evidence=[asdict(item) for item in sample.gold_evidence],
+                retrieved_context=[asdict(item) for item in selected_contexts],
                 response=None,
                 experiment=self.experiment.id,
                 retrieval_latency_ms=retrieval_latency,
@@ -446,13 +440,13 @@ class BenchmarkRunner:
                 generator_model=self.generator_model,
                 embedding_model=self.embedding_model,
                 rerank_model=self.rerank_model,
-                retrieval_candidates=[context_to_dict(item) for item in retrieval_candidates],
+                retrieval_candidates=[asdict(item) for item in retrieval_candidates],
                 status="error",
                 error=_safe_error(exc),
                 source_index=sample.source_index,
                 question_type=str(sample.metadata.get("question_type") or ""),
                 started_at=started_at,
-                completed_at=_utc_now(),
+                completed_at=utc_now_iso(),
                 request_ids=request_ids,
                 metadata=metadata,
             )
@@ -472,7 +466,7 @@ class BenchmarkRunner:
                 "query": sample.query,
                 "ground_truth_answer": sample.ground_truth_answer,
                 "question_type": sample.metadata.get("question_type"),
-                "gold_evidence": [evidence_to_dict(item) for item in sample.gold_evidence],
+                "gold_evidence": [asdict(item) for item in sample.gold_evidence],
             }
             for sample in samples
         ]
@@ -561,7 +555,7 @@ class BenchmarkRunner:
         )
         manifest = self._prepare_manifest(contract, resume=resume)
         existing = latest_jsonl_by_key(self.output_path) if resume else {}
-        started_at = _utc_now()
+        started_at = utc_now_iso()
         attempted = successful = failed = resumed = 0
 
         for sample in samples:
@@ -586,7 +580,7 @@ class BenchmarkRunner:
             failed_samples=failed,
             resumed_samples=resumed,
             started_at=started_at,
-            completed_at=_utc_now(),
+            completed_at=utc_now_iso(),
         )
         manifest["status"] = "completed" if failed == 0 else "completed_with_failures"
         manifest["summary"] = asdict(summary)

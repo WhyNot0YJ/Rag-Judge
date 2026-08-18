@@ -40,29 +40,8 @@ METRIC_GROUPS: dict[str, tuple[str, ...]] = {
     ),
 }
 
-# RAGChecker used the short group names before commit 1a947af.  Metric names
-# themselves did not change, so only these evidence-backed aliases are needed.
-LEGACY_GROUP_ALIASES: dict[str, str] = {
-    "overall": OVERALL_METRICS,
-    "retriever": RETRIEVER_METRICS,
-    "generator": GENERATOR_METRICS,
-    "all": ALL_METRICS,
-    OVERALL_METRICS: OVERALL_METRICS,
-    RETRIEVER_METRICS: RETRIEVER_METRICS,
-    GENERATOR_METRICS: GENERATOR_METRICS,
-    ALL_METRICS: ALL_METRICS,
-}
-
 _METRIC_TO_GROUP = {
     metric: group for group, metrics in METRIC_GROUPS.items() for metric in metrics
-}
-_CLOSED_BOOK_NAMES = {
-    "e0",
-    "e0_closed",
-    "e0_closed_book",
-    "closed",
-    "closed_book",
-    "closedbook",
 }
 
 
@@ -73,7 +52,7 @@ def _normalise_name(value: str) -> str:
 def is_closed_book_experiment(experiment: str) -> bool:
     """Return whether *experiment* is the E0 closed-book condition."""
 
-    return _normalise_name(experiment) in _CLOSED_BOOK_NAMES
+    return experiment == "e0_closed"
 
 
 def metric_selector_for_experiment(experiment: str) -> str:
@@ -123,7 +102,7 @@ def parse_ragchecker_metrics(
     *,
     metric_selector: str | None = None,
 ) -> dict[str, dict[str, float | None]]:
-    """Parse v0.1.9 metrics and the historical short group aliases.
+    """Parse official v0.1.9 metric groups.
 
     Missing metrics remain ``None``.  They are never converted to zero.  This
     distinction is especially important for E0, where all context-dependent
@@ -133,32 +112,27 @@ def parse_ragchecker_metrics(
     output = empty_metric_groups()
     source = _metric_source(value)
 
-    # Current and historical outputs are grouped.  Some integration artifacts
-    # also expose the eleven official metric keys as a flat mapping.
+    # Official v0.1.9 output groups metrics per group; its "all_metrics"
+    # container exposes the eleven official metric keys as a flat mapping.
     for raw_group, raw_metrics in source.items():
-        group = LEGACY_GROUP_ALIASES.get(_normalise_name(str(raw_group)))
-        if group in METRIC_GROUPS and isinstance(raw_metrics, Mapping):
+        if not isinstance(raw_metrics, Mapping):
+            continue
+        group = _normalise_name(str(raw_group))
+        if group in METRIC_GROUPS:
             for raw_metric, raw_value in raw_metrics.items():
                 metric = _normalise_name(str(raw_metric))
                 if metric in METRIC_GROUPS[group]:
                     output[group][metric] = _finite_number(raw_value)
-        elif group == ALL_METRICS and isinstance(raw_metrics, Mapping):
+        elif group == ALL_METRICS:
             for raw_metric, raw_value in raw_metrics.items():
                 metric = _normalise_name(str(raw_metric))
                 canonical_group = _METRIC_TO_GROUP.get(metric)
                 if canonical_group:
                     output[canonical_group][metric] = _finite_number(raw_value)
-        else:
-            metric = _normalise_name(str(raw_group))
-            canonical_group = _METRIC_TO_GROUP.get(metric)
-            if canonical_group:
-                output[canonical_group][metric] = _finite_number(raw_metrics)
 
-    if metric_selector is not None:
-        selector = LEGACY_GROUP_ALIASES.get(_normalise_name(metric_selector), metric_selector)
-        if selector == OVERALL_METRICS:
-            for group in (RETRIEVER_METRICS, GENERATOR_METRICS):
-                output[group] = {metric: None for metric in METRIC_GROUPS[group]}
+    if metric_selector is not None and _normalise_name(metric_selector) == OVERALL_METRICS:
+        for group in (RETRIEVER_METRICS, GENERATOR_METRICS):
+            output[group] = {metric: None for metric in METRIC_GROUPS[group]}
     return output
 
 

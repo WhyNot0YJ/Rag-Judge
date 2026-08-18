@@ -98,11 +98,3 @@ class BenchmarkResult:
         if "retrieval_candidates" not in value:
             payload["retrieval_candidates"] = list(value.get("retrieved_context") or [])
         return cls(**payload)
-
-
-def evidence_to_dict(evidence: GoldEvidence) -> dict[str, Any]:
-    return asdict(evidence)
-
-
-def context_to_dict(context: RetrievedContext) -> dict[str, Any]:
-    return asdict(context)

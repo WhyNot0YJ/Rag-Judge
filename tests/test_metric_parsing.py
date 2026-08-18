@@ -39,20 +39,6 @@ def test_parses_current_v019_metric_groups() -> None:
     assert parsed[GENERATOR_METRICS]["faithfulness"] == 85.0
 
 
-def test_parses_evidence_backed_pre_v019_group_aliases() -> None:
-    parsed = parse_ragchecker_metrics(
-        {
-            "overall": {"precision": 75, "recall": 50, "f1": 60},
-            "retriever": {"claim_recall": 40, "context_precision": 30},
-            "generator": {"faithfulness": 90},
-        }
-    )
-    assert parsed[OVERALL_METRICS]["f1"] == 60.0
-    assert parsed[RETRIEVER_METRICS]["claim_recall"] == 40.0
-    assert parsed[GENERATOR_METRICS]["faithfulness"] == 90.0
-    assert parsed[GENERATOR_METRICS]["hallucination"] is None
-
-
 def test_closed_book_context_metrics_are_explicitly_null() -> None:
     parsed = parse_ragchecker_metrics(
         {

@@ -10,7 +10,6 @@ import re
 import time
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import asdict, dataclass
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -21,7 +20,7 @@ from rag_benchmark.adapters.ragflow import (
     RAGFlowClient,
     is_ambiguous_mutation_error,
 )
-from rag_benchmark.io import atomic_write_json, read_json
+from rag_benchmark.io import atomic_write_json, read_json, utc_now_iso
 from rag_benchmark.models import CorpusDocument
 from rag_benchmark.settings import PROJECT_ROOT, load_yaml
 
@@ -29,10 +28,6 @@ _SECRET_PATTERN = re.compile(r"\bsk-[A-Za-z0-9_-]{8,}\b")
 _UPLOAD_FORMAT_VERSION = "multihop-readable-text-v1"
 _CHUNK_METHOD = "naive"
 _PARSER_CONFIG: dict[str, Any] = {"chunk_token_num": 256, "delimiter": "\n"}
-
-
-def _now() -> str:
-    return datetime.now(timezone.utc).isoformat()
 
 
 def _sha256(text: str) -> str:
@@ -187,7 +182,7 @@ class CorpusImporter:
         }
 
     def _save_state(self, state: dict[str, Any]) -> None:
-        state["updated_at"] = _now()
+        state["updated_at"] = utc_now_iso()
         atomic_write_json(self.state_path, state)
 
     def _save_failures(self, failures: Mapping[str, dict[str, Any]]) -> None:
@@ -195,7 +190,7 @@ class CorpusImporter:
             self.failure_report_path,
             {
                 "schema_version": 1,
-                "generated_at": _now(),
+                "generated_at": utc_now_iso(),
                 "dataset_name": self.dataset_name,
                 "failure_count": len(failures),
                 "failures": [failures[key] for key in sorted(failures)],
@@ -216,7 +211,7 @@ class CorpusImporter:
             "stage": stage,
             "error_type": type(exc).__name__ if isinstance(exc, BaseException) else "Error",
             "message": _safe_error(exc) if isinstance(exc, BaseException) else _safe_text(str(exc)),
-            "timestamp": _now(),
+            "timestamp": utc_now_iso(),
         }
         self._save_failures(failures)
 
@@ -438,7 +433,7 @@ class CorpusImporter:
                 "token_count": status.token_count,
                 "progress": status.progress,
                 "stage": "complete" if status.successful else "parse",
-                "updated_at": _now(),
+                "updated_at": utc_now_iso(),
             }
         )
         if status.successful:
@@ -516,13 +511,13 @@ class CorpusImporter:
             for ragflow_id in accepted:
                 document = by_ragflow_id[ragflow_id]
                 state["documents"][document.id].update(
-                    {"status": "RUNNING", "stage": "parse", "updated_at": _now()}
+                    {"status": "RUNNING", "stage": "parse", "updated_at": utc_now_iso()}
                 )
                 self._save_state(state)
             for ragflow_id in remaining:
                 document = by_ragflow_id[ragflow_id]
                 state["documents"][document.id].update(
-                    {"status": "FAILED", "stage": "parse_submit", "updated_at": _now()}
+                    {"status": "FAILED", "stage": "parse_submit", "updated_at": utc_now_iso()}
                 )
                 self._record_failure(
                     failures,
@@ -546,7 +541,7 @@ class CorpusImporter:
                 for ragflow_id in exc.pending_document_ids:
                     document = by_ragflow_id[ragflow_id]
                     record = state["documents"][document.id]
-                    record.update({"status": "PENDING", "stage": "poll", "updated_at": _now()})
+                    record.update({"status": "PENDING", "stage": "poll", "updated_at": utc_now_iso()})
                     self._record_failure(failures, document, stage="poll", exc=exc)
                 self._save_state(state)
             except Exception as exc:
@@ -554,7 +549,7 @@ class CorpusImporter:
                 for ragflow_id in batch:
                     document = by_ragflow_id[ragflow_id]
                     state["documents"][document.id].update(
-                        {"status": "PENDING", "stage": "poll", "updated_at": _now()}
+                        {"status": "PENDING", "stage": "poll", "updated_at": utc_now_iso()}
                     )
                     self._record_failure(failures, document, stage="poll", exc=exc)
                 self._save_state(state)
@@ -652,7 +647,7 @@ class CorpusImporter:
                 exc = RuntimeError(
                     "Pinned corpus content changed for an existing import state; use a new dataset version"
                 )
-                record.update({"status": "FAILED", "stage": "reconcile", "updated_at": _now()})
+                record.update({"status": "FAILED", "stage": "reconcile", "updated_at": utc_now_iso()})
                 self._record_failure(failures, document, stage="reconcile", exc=exc)
                 self._save_state(state)
                 continue
@@ -711,7 +706,7 @@ class CorpusImporter:
                         "attempts": int(record.get("attempts", 0)) + 1,
                         "status": _normalise_run(remote.get("run"), remote.get("progress")),
                         "stage": "metadata",
-                        "updated_at": _now(),
+                        "updated_at": utc_now_iso(),
                     }
                 )
                 self._save_state(state)
@@ -726,13 +721,13 @@ class CorpusImporter:
                         metadata=expected_metadata,
                     )
                 record["metadata_synced"] = True
-                record["updated_at"] = _now()
+                record["updated_at"] = utc_now_iso()
                 failures.pop(document.id, None)
                 self._save_state(state)
                 self._save_failures(failures)
             except Exception as exc:
                 record.update(
-                    {"status": "FAILED", "stage": operation_stage, "updated_at": _now()}
+                    {"status": "FAILED", "stage": operation_stage, "updated_at": utc_now_iso()}
                 )
                 self._record_failure(failures, document, stage=operation_stage, exc=exc)
                 self._save_state(state)
@@ -746,7 +741,7 @@ class CorpusImporter:
                         "chunk_count": remote.get("chunk_count"),
                         "token_count": remote.get("token_count"),
                         "stage": "complete",
-                        "updated_at": _now(),
+                        "updated_at": utc_now_iso(),
                     }
                 )
                 failures.pop(document.id, None)
@@ -791,7 +786,7 @@ class CorpusImporter:
             if remote is None:
                 record = state["documents"][document.id]
                 record.update(
-                    {"status": "FAILED", "stage": "reconcile", "updated_at": _now()}
+                    {"status": "FAILED", "stage": "reconcile", "updated_at": utc_now_iso()}
                 )
                 if document.id not in failures:
                     self._record_failure(
@@ -812,7 +807,7 @@ class CorpusImporter:
             except Exception as exc:
                 record = state["documents"][document.id]
                 record.update(
-                    {"status": "FAILED", "stage": "reconcile", "updated_at": _now()}
+                    {"status": "FAILED", "stage": "reconcile", "updated_at": utc_now_iso()}
                 )
                 if document.id not in failures:
                     self._record_failure(

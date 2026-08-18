@@ -12,7 +12,6 @@ import importlib.metadata
 import json
 import time
 from collections.abc import Mapping, Sequence
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -24,14 +23,10 @@ from rag_benchmark.adapters.ragchecker import (
     BailianRAGCheckerLLM,
     parse_ragchecker_metrics,
 )
-from rag_benchmark.io import atomic_write_json, read_json
+from rag_benchmark.io import atomic_write_json, read_json, utc_now_iso_z
 from rag_benchmark.retry import RetryPolicy
 
 REFCHECKER_VERSION = "0.2.17"
-
-
-def _utc_now() -> str:
-    return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
 
 
 def _distribution_version(name: str) -> str | None:
@@ -184,7 +179,7 @@ def evaluate_payload(
         custom_llm_api_func=custom_llm_api,
     )
 
-    started_at = _utc_now()
+    started_at = utc_now_iso_z()
     started = time.perf_counter()
     try:
         evaluator.evaluate(
@@ -204,7 +199,7 @@ def evaluate_payload(
             if callable(close):
                 close()
     elapsed_ms = (time.perf_counter() - started) * 1000.0
-    completed_at = _utc_now()
+    completed_at = utc_now_iso_z()
     stats = custom_llm_api.snapshot().to_dict()
     judge = {
         "provider": "bailian",
