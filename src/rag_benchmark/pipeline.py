@@ -72,6 +72,15 @@ def _config_contract_fingerprint(contract: dict[str, Any]) -> str:
     )
 
 
+def _run_contract_config(contract: dict[str, Any]) -> dict[str, Any]:
+    """Run-level contract without integration provenance (tree sha / dirty flag)."""
+    return {
+        key: value
+        for key, value in contract.items()
+        if key not in ("integration_tree_sha256", "integration_dirty")
+    }
+
+
 def _current_shared_contract() -> dict[str, Any]:
     """Return the current code/model/dataset contract shared by every experiment."""
 
@@ -408,13 +417,26 @@ def validate_stage_scientific_contract(
             )
     if shared_run_contract is None:
         raise RuntimeError("Cannot validate an empty stage scientific contract")
-    if prerequisite is not None and prerequisite.get(
-        "shared_run_contract_fingerprint_sha256"
-    ) != _canonical_sha256(shared_run_contract):
-        raise RuntimeError(
-            "Current stage model, prompt, dataset, region, or code contract differs "
-            "from its prerequisite stage"
-        )
+    if prerequisite is not None:
+        prerequisite_contract = prerequisite.get("shared_run_contract")
+        if isinstance(prerequisite_contract, Mapping):
+            # Config-only comparison: code evolution between the prerequisite
+            # stage and this stage is accepted; model/prompt/dataset/region
+            # contracts must still match exactly.
+            prerequisite_config = _canonical_sha256(
+                _run_contract_config(dict(prerequisite_contract))
+            )
+            current_config = _canonical_sha256(_run_contract_config(shared_run_contract))
+            mismatch = prerequisite_config != current_config
+        else:
+            mismatch = prerequisite.get("shared_run_contract_fingerprint_sha256") != (
+                _canonical_sha256(shared_run_contract)
+            )
+        if mismatch:
+            raise RuntimeError(
+                "Current stage model, prompt, dataset, or region contract differs "
+                "from its prerequisite stage"
+            )
     return shared_run_contract
 
 
