@@ -69,8 +69,19 @@ def _current_shared_contract() -> dict[str, Any]:
     models = load_yaml("configs/models.yaml")
     benchmark = load_yaml("configs/benchmark.yaml")
     upstreams = load_yaml("upstreams.lock.yaml")
+    # The judge model is deliberately excluded: the automatic fallback chain
+    # may switch judges between runs (mixed judges accepted by the project
+    # owner). Judge provenance stays recorded per experiment in the ragchecker
+    # metadata instead of the stage contract.
+    contract_models = dict(models)
+    if isinstance(contract_models.get("bailian"), dict):
+        contract_models["bailian"] = {
+            key: value
+            for key, value in contract_models["bailian"].items()
+            if key != "judge"
+        }
     return {
-        "models": models,
+        "models": contract_models,
         "benchmark": {
             "dataset": benchmark.get("dataset"),
             "generator": benchmark.get("generator"),
