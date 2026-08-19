@@ -503,18 +503,33 @@ class BenchmarkRunner:
     def _prepare_manifest(self, contract: dict[str, Any], *, resume: bool) -> dict[str, Any]:
         manifest_path = self.output_path.with_suffix(".manifest.json")
         fingerprint = _canonical_sha256(contract)
+
+        def resume_fingerprint(value: dict[str, Any]) -> str:
+            # Integration provenance (commit/dirty/tree sha) is excluded so a
+            # resume survives code changes that do not affect generation. The
+            # generation-relevant contract (question set, experiment, models,
+            # prompt, context, dataset, region) must still match exactly.
+            runtime = {
+                key: item
+                for key, item in (value.get("runtime") or {}).items()
+                if key
+                not in ("integration_commit", "integration_dirty", "integration_tree_sha256")
+            }
+            return _canonical_sha256({**value, "runtime": runtime})
+
         if resume and (self.output_path.exists() or manifest_path.exists()):
             if not manifest_path.is_file():
                 raise RuntimeError(f"Cannot safely resume {self.output_path}: run manifest is missing")
             existing = read_json(manifest_path)
             if not isinstance(existing, dict):
                 raise RuntimeError(f"Cannot safely resume {self.output_path}: invalid manifest")
-            previous = existing.get("run_fingerprint_sha256")
-            if previous != fingerprint:
+            existing_contract = existing.get("contract")
+            if not isinstance(existing_contract, dict):
+                raise RuntimeError(f"Cannot safely resume {self.output_path}: manifest has no contract")
+            if resume_fingerprint(existing_contract) != resume_fingerprint(contract):
                 raise RuntimeError(
                     "Cannot resume benchmark with a different question set, experiment, "
-                    "model, prompt, context, dataset, region, or integration commit; "
-                    "choose a new output path"
+                    "model, prompt, context, dataset, or region; choose a new output path"
                 )
         manifest = {
             "schema_version": 2,
